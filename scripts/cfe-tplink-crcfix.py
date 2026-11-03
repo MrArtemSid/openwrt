@@ -3,89 +3,143 @@
 #
 # Copyright (C) 2022 OpenWrt.org, based on cameo-tag.py
 #
-# This tool fixes the CRC32 (kernel+rootfs) found in CFE headers from
-# TP-Link bcm63xx devices.
+# This tool finishes the CFE images of TP-Link bcm63xx/bmips devices.
 #
-# The checksum is stored inverted, big endian, at offset 0x94 or 0x98 of the
-# 512 byte header. It covers the data from the end of the header up to
-# rootfs_offset + rootfs_length, as computed by the CFE itself.
+# The TP-Link CFE (1.0.38-116.174 on the Archer VR400) flashes two files:
 #
-# The TP-Link CFE of the Archer VR400 (1.0.38-116.174) also verifies md5sum1
-# at 0x40 of the header: it is an MD5 over the *whole* image with the md5sum1
-# field replaced by a salt, the "boot" salt when boot_len is non-zero (this is
-# what mktplinkfw2's get_md5() computes). Writing the CRC after mktplinkfw2
-# has already filled in md5sum1 therefore invalidates the md5 and the
-# bootloader answers "Image md5 checksum is not correct", so the md5 is
-# recalculated here, after the CRC.
+#  * "kernel": the 0x200 byte TP-Link tag followed by the lzma kernel, written
+#    to the start of the firmware partition and padded up to the rootfs;
+#  * "rootfs": the squashfs, written to 0x20200 + rootfs_ofs, i.e. the CFE
+#    counts rootfs_ofs from the end of the tag.
 #
-# Everything that follows in the image has to stay outside the md5: the
-# sysupgrade trailer appended by Build/append-metadata is covered by fwtool's
-# own checksum, which is only valid when the trailer is written last. That is
-# why the CFE-flashable image is built without it.
+# mktplinkfw2 stores the offset of the rootfs relative to the start of the
+# file (which includes the tag), so it is 0x200 too large for the CFE; and
+# mtdsplit_tplink uses the same field as an offset into the firmware
+# partition, where the rootfs has to start on an erase block boundary. The
+# field is therefore rewritten to part_ofs - 0x200, where part_ofs is the
+# aligned rootfs offset counted from the tag.
+#
+# On top of that two checksums live in the tag:
+#
+#  * crc32 at 0x94 or 0x98: inverted, big endian, over the bytes from the end
+#    of the tag up to rootfs_ofs + rootfs_len, which is everything from the
+#    kernel to the end of the rootfs;
+#  * md5sum1 at 0x40: the md5 of the whole image with the md5sum1 field
+#    replaced by a salt, the "boot" salt when boot_len is non-zero (this is
+#    what mktplinkfw2's get_md5() computes) and the "normal" one otherwise.
+#    It has to be written after the crc32, because writing the crc32 into the
+#    tag invalidates an md5 that was computed before it.
+#
+# Nothing may follow the rootfs in a CFE-flashable image, except the
+# sysupgrade metadata trailer, which is appended after this script has run
+# and is outside the range of both checksums. The kernel and rootfs files the
+# CFE expects can be extracted with --extract.
 
 import argparse
 import hashlib
 import os
 import struct
+import sys
 import zlib
 
-READ_UNTIL_EOF = -1
-CFE_HEADER_SIZE = 512
+CFE_HEADER_SIZE = 0x200
 
 MD5SUM1_OFFSET = 0x40
 MD5SUM1_LEN = 16
+KERNEL_LEN_OFFSET = 0x78
+ROOTFS_OFS_OFFSET = 0x7c
+ROOTFS_LEN_OFFSET = 0x80
 BOOT_LEN_OFFSET = 0x88
+
 SALT_NORMAL = bytes.fromhex('dcd73aa5c39598fbdcd9e7f40eae4737')
 SALT_BOOT = bytes.fromhex('8cef335fd5c5cefaac9c28dab2e90f42')
 
-
-def read_buffer(offset, count):
-    args.cfeimage_file.seek(offset)
-    return bytearray(args.cfeimage_file.read(count))
+SQUASHFS_MAGIC = b'hsqs'
 
 
-def write_buffer(whence, buf):
-    args.cfeimage_file.seek(0, whence)
-    args.cfeimage_file.write(buf)
+def get_u32(buf, offset):
+    return struct.unpack('>I', buf[offset:offset + 4])[0]
+
+
+def set_u32(buf, offset, value):
+    buf[offset:offset + 4] = struct.pack('>I', value)
 
 
 def invertcrc(buf):
-    return (zlib.crc32(buf) ^ 0xffffffff).to_bytes(4, 'big')
+    return (zlib.crc32(buf) ^ 0xffffffff) & 0xffffffff
 
 
-def checksum_header(buf):
-    BINCRC32 = args.crc_offset
-    ROOTFSADDRESS = buf[124:128]
-    ROOTFSLEN = buf[128:132]
-    IMLEN = struct.unpack('>i', ROOTFSADDRESS)[0] + struct.unpack('>i', ROOTFSLEN)[0] + CFE_HEADER_SIZE
-    # The range may run past the end of a partially filled image (the CFE
-    # rounds it up to a block), only the written bytes can be checksummed.
-    if IMLEN > len(buf):
-        IMLEN = len(buf)
-    buf[BINCRC32:BINCRC32+4] = invertcrc(buf[CFE_HEADER_SIZE:IMLEN])
-    return buf
+def rootfs_offset(buf, block_size):
+    """Offset of the squashfs counted from the start of the image."""
+    offset = CFE_HEADER_SIZE + get_u32(buf, KERNEL_LEN_OFFSET)
+    start = (offset + block_size - 1) & ~(block_size - 1)
+    # mktplinkfw2 aligns the rootfs to the block size counted from the kernel
+    # file, which can put it one block below the aligned kernel end. Accept
+    # both, but nothing further.
+    for candidate in (start, start - block_size):
+        if candidate >= offset and \
+           buf[candidate:candidate + 4] == SQUASHFS_MAGIC:
+            return candidate
+    sys.exit("no squashfs at 0x%x or 0x%x, is the image aligned to 0x%x?"
+             % (start, start - block_size, block_size))
+
+
+def fix_rootfs_offset(buf, block_size):
+    """Store rootfs_ofs the way the CFE and mtdsplit_tplink read it."""
+    part_ofs = rootfs_offset(buf, block_size)
+    set_u32(buf, ROOTFS_OFS_OFFSET, part_ofs - CFE_HEADER_SIZE)
+    return part_ofs
+
+
+def checksum_header(buf, part_ofs, crc_offset):
+    rootfs_len = get_u32(buf, ROOTFS_LEN_OFFSET)
+    end = part_ofs + rootfs_len
+    if end > len(buf):
+        sys.exit("rootfs ends at 0x%x, past the end of the image (0x%x)"
+                 % (end, len(buf)))
+    set_u32(buf, crc_offset, invertcrc(buf[CFE_HEADER_SIZE:end]))
 
 
 def checksum_md5(buf):
-    boot_len = struct.unpack('>i', buf[BOOT_LEN_OFFSET:BOOT_LEN_OFFSET+4])[0]
+    boot_len = get_u32(buf, BOOT_LEN_OFFSET)
     salt = SALT_BOOT if boot_len else SALT_NORMAL
     tmp = bytearray(buf)
-    tmp[MD5SUM1_OFFSET:MD5SUM1_OFFSET+MD5SUM1_LEN] = salt
-    buf[MD5SUM1_OFFSET:MD5SUM1_OFFSET+MD5SUM1_LEN] = hashlib.md5(bytes(tmp)).digest()
-    return buf
+    tmp[MD5SUM1_OFFSET:MD5SUM1_OFFSET + MD5SUM1_LEN] = salt
+    buf[MD5SUM1_OFFSET:MD5SUM1_OFFSET + MD5SUM1_LEN] = \
+        hashlib.md5(bytes(tmp)).digest()
 
 
-parser = argparse.ArgumentParser(description='Insert CRC in tplink CFE firmware tags.')
+parser = argparse.ArgumentParser(description='Fix the checksums of TP-Link '
+                                             'CFE firmware images.')
 parser.add_argument('cfeimage_file', type=argparse.FileType('r+b'))
 # crc_offset is 148 (0x94) or 152 (0x98)
 parser.add_argument('crc_offset', type=lambda x: int(x, 0))
+parser.add_argument('--block-size', type=lambda x: int(x, 0), default=0x10000,
+                    help='erase block size the rootfs is aligned to')
+parser.add_argument('--extract', choices=('kernel', 'rootfs'),
+                    help='write the part of the image the CFE flashes')
+parser.add_argument('--output', type=argparse.FileType('wb'),
+                    help='output file for --extract')
 args = parser.parse_args()
+
+if bool(args.extract) != bool(args.output):
+    parser.error('--extract and --output have to be used together')
 
 args.cfeimage_file.seek(0, os.SEEK_END)
 if args.cfeimage_file.tell() <= CFE_HEADER_SIZE:
     raise ValueError(f"CFE image must be larger than {CFE_HEADER_SIZE} bytes")
 
-buf = read_buffer(0, READ_UNTIL_EOF)
-buf = checksum_header(buf)
-buf = checksum_md5(buf)
-write_buffer(os.SEEK_SET, buf)
+args.cfeimage_file.seek(0, os.SEEK_SET)
+buf = bytearray(args.cfeimage_file.read())
+
+part_ofs = fix_rootfs_offset(buf, args.block_size)
+checksum_header(buf, part_ofs, args.crc_offset)
+checksum_md5(buf)
+
+args.cfeimage_file.seek(0, os.SEEK_SET)
+args.cfeimage_file.write(buf)
+
+if args.extract == 'kernel':
+    args.output.write(buf[0:part_ofs])
+elif args.extract == 'rootfs':
+    args.output.write(buf[part_ofs:part_ofs + get_u32(buf, ROOTFS_LEN_OFFSET)])
