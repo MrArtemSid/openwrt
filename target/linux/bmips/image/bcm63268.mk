@@ -155,7 +155,6 @@ define Device/tplink_archer-vr400-v1
     kmod-b43 \
     kmod-bcma \
     kmod-bcm6362-wlan-shim \
-    kmod-input-gpio-keys-polled \
     kmod-leds-bcm6328 \
     kmod-leds-gpio \
     broadcom-4360-vr400-sprom \
