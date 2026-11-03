@@ -332,6 +332,7 @@ config PACKAGE_B43_USE_BCMA
 		bool "Enable support for AC-PHYs"
 		depends on TARGET_bcm53xx || TARGET_bmips
 		select DRIVER_11AC_SUPPORT
+		default y if TARGET_bmips_bcm63268
 		default n
 		help
 		  Enable support for AC-PHY (802.11ac). This includes support for
