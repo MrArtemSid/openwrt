@@ -176,28 +176,40 @@
 		label = "green:wan";
 	};
 
+	/*
+	 * The four Ethernet port LEDs are the EPHY0..EPHY3 activity LEDs of
+	 * the boardparms (GPIO 9, 10, 11 and 12). The LED controller can only
+	 * mux EPHY link/activity signals to pins 0..7, so these pins are
+	 * plain outputs and are driven from userspace by the netdev triggers.
+	 * The port order follows the switch: EPHY0 is LAN3, EPHY1 is LAN2,
+	 * EPHY2 is LAN1 and EPHY3 is the LAN4/WAN port.
+	 */
 	led@9 {
-		/* EPHY1 activity */
+		/* EPHY0 */
 		reg = <9>;
-		brcm,hardware-controlled;
+		active-low;
+		label = "green:lan3";
 	};
 
 	led@10 {
-		/* EPHY2 activity */
+		/* EPHY1 */
 		reg = <10>;
-		brcm,hardware-controlled;
+		active-low;
+		label = "green:lan2";
 	};
 
 	led@11 {
-		/* EPHY3 activity */
+		/* EPHY2 */
 		reg = <11>;
-		brcm,hardware-controlled;
+		active-low;
+		label = "green:lan1";
 	};
 
 	led@12 {
-		/* GPHY1 activity, LAN4/WAN port */
+		/* EPHY3 */
 		reg = <12>;
-		brcm,hardware-controlled;
+		active-low;
+		label = "green:lan4";
 	};
 
 	led@14 {
