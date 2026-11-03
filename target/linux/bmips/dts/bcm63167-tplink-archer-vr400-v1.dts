@@ -52,6 +52,44 @@
 			gpios = <&gpio 36 GPIO_ACTIVE_LOW>;
 		};
 	};
+
+	/*
+	 * 5 GHz radio: an off-chip BCM4360 behind the SoC PCIe controller.
+	 * The SROM is not in the chip's OTP, the vendor firmware loads it
+	 * from /etc/wlan/bcm4352_map.bin (rev 11, 468 bytes); the same blob
+	 * ships as brcm/bcm4360-vr400-sprom.bin. b43 reads the dev_id word
+	 * itself and sees a 5 GHz-only 2x2 BCM4352, which is what the board
+	 * has.
+	 */
+	bcm4360-sprom {
+		compatible = "brcm,bcma-sprom";
+
+		pci-bus = <1>;
+		pci-dev = <0>;
+
+		nvmem-cells = <&macaddr_cferom_6a0 1>;
+		nvmem-cell-names = "mac-address";
+
+		brcm,sprom = "brcm/bcm4360-vr400-sprom.bin";
+	};
+
+	/*
+	 * 2.4 GHz radio: the WLAN block integrated in the BCM63167. Its
+	 * fallback SPROM is the rev 8 image taken from the board's OEM WLAN
+	 * package (PA calibration included) and shipped by
+	 * broadcom-63268-sprom; the blob is bound to the bcma bus that the
+	 * wlan SHIM driver instantiates, hence the phandle match.
+	 */
+	wlan-sprom {
+		compatible = "brcm,bcma-sprom";
+
+		bcma-bus = <&wlan>;
+
+		nvmem-cells = <&macaddr_cferom_6a0 0>;
+		nvmem-cell-names = "mac-address";
+
+		brcm,sprom = "brcm/bcm63268-sprom.bin";
+	};
 };
 
 &ehci {
@@ -194,6 +232,10 @@
 };
 
 &pcie {
+	status = "okay";
+};
+
+&wlan {
 	status = "okay";
 };
 

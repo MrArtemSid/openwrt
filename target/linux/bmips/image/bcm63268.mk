@@ -152,9 +152,15 @@ define Device/tplink_archer-vr400-v1
   TPLINK_HWREVADD := 0x0
   TPLINK_FLASHLAYOUT := 16Mqca
   DEVICE_PACKAGES := $(USB2_PACKAGES) \
+    kmod-b43 \
+    kmod-bcma \
+    kmod-bcm6362-wlan-shim \
     kmod-input-gpio-keys-polled \
     kmod-leds-bcm6328 \
-    kmod-leds-gpio
+    kmod-leds-gpio \
+    broadcom-4360-vr400-sprom \
+    broadcom-63268-sprom \
+    wpad-basic-mbedtls
 endef
 TARGET_DEVICES += tplink_archer-vr400-v1
 
