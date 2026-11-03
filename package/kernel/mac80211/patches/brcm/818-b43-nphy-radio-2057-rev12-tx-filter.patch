@@ -1,0 +1,114 @@
+From: MrArtemSid <artem.sid.key@gmail.com>
+Subject: [PATCH] b43: nphy: restore the operating TX filter for radio 2057 rev 12
+
+With 817 applied the embedded 2.4 GHz radio of the BCM63167 comes up and
+CCK works, but every OFDM rate (6..54 Mbit/s) is dead: the client
+authenticates and associates (those frames go out at 1 Mbit/s CCK), never
+gets DHCP and drops the link after ~18 s.
+
+CCK and OFDM share the whole TX chain - PA bias, IQ correction, TPC - so
+the only thing that can differ between them in the TX path is the digital
+TX filter.  b43_nphy_int_pa_set_tx_dig_filters() programs rows 0/1/2 of
+tbl_tx_filter_coef_rev4[], which is the set the vendor driver uses while
+the TX IQ/LO loopback calibration runs, and it never installs the filter
+meant for normal operation.  brcmsmac does that in
+wlc_phy_ipa_restore_tx_digi_filts_nphy(): 0x186 gets row 3 (20 MHz) or,
+in 40 MHz mode, 0x195 gets row 4.  Rows 0..6 of b43's table are byte
+identical to the vendor's NPHY_IPA_REV4_txdigi_filtcoeffs, so only the
+selection was missing.
+
+Keeping the calibration response is survivable for CCK, whose spectrum is
+narrow, but it ruins the OFDM spectrum.
+
+Restore the operating filter for N-PHY rev 8 + radio 0x2057 rev 12 only,
+and unconditionally: that is the combination this was measured on, and no
+other b43 device uses it.
+
+Measured on a TP-Link Archer VR400 v1 (BCM63268), channel 6, 802.11g
+without HT:
+
+  before  OFDM TX dead, client drops the link after 18 s, CCK 1..11 only
+  after   tx/rx 48..54 Mbit/s, link stable for more than 235 s,
+          ping -s 1400 gives 0..3 % loss (36 % in one run), tx retries ~45 %
+
+The rev 12 branches of the vendor workarounds function were tried on the
+same box and did not help: its IPA2G/PAD2G/TXMIX2G trims made the link
+worse (36 Mbit/s, 91 % retries, 10 % loss) and leaving PAPD disabled
+dropped it completely, so neither is part of this patch.
+
+Signed-off-by: MrArtemSid <artem.sid.key@gmail.com>
+---
+ drivers/net/wireless/broadcom/b43/phy_n.c | 48 +++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+--- a/drivers/net/wireless/broadcom/b43/phy_n.c
++++ b/drivers/net/wireless/broadcom/b43/phy_n.c
+@@ -98,6 +98,18 @@
+ 		(dev->phy.n->ipa5g_on && band == NL80211_BAND_5GHZ));
+ }
+ 
++/*
++ * N-PHY rev 8 with radio 0x2057 rev 12: the 2.4 GHz radio embedded in the
++ * BCM63167/BCM63268 (TP-Link Archer VR400 v1).  Its TX chain needs the
++ * workaround below, and nothing else in b43 uses this combination, so keep
++ * the test as narrow as possible.
++ */
++static inline bool b43_nphy_radio_2057_rev12(struct b43_wldev *dev)
++{
++	return dev->phy.rev == 8 && dev->phy.radio_ver == 0x2057 &&
++	       dev->phy.radio_rev == 12;
++}
++
+ /* https://bcm-v4.sipsolutions.net/802.11/PHY/N/RxCoreGetState */
+ static u8 b43_nphy_get_rx_core_state(struct b43_wldev *dev)
+ {
+@@ -4923,6 +4935,39 @@
+ 				      tbl_tx_filter_coef_rev4[2]);
+ }
+ 
++/*
++ * The coefficients b43 programs above are the ones the vendor uses while its
++ * TX IQ/LO loopback calibration runs (rows 0/1/2 of its IPA tx digi filter
++ * table); the filters for normal operation are rows 3 (20 MHz) and 4
++ * (40 MHz), and brcmsmac installs them again with
++ * wlc_phy_ipa_restore_tx_digi_filts_nphy() once the calibration is done.
++ * b43 never does that, so the 20 MHz TXF block at 0x186 keeps the calibration
++ * response forever.  That response is flat enough for CCK to survive, but it
++ * destroys the OFDM spectrum - on radio 0x2057 rev 12 so badly that OFDM TX
++ * never works at all while CCK is fine.
++ *
++ * Only the selection is fixed here; rows 0..6 of tbl_tx_filter_coef_rev4[] are
++ * byte identical to the vendor table.  The 5 GHz row is already in place when
++ * this runs (see b43_nphy_int_pa_set_tx_dig_filters()), so it is left alone.
++ */
++static void b43_nphy_ipa_restore_tx_digi_filts(struct b43_wldev *dev)
++{
++	if (b43_is_40mhz(dev)) {
++		b43_nphy_pa_set_tx_dig_filter(dev, 0x195,
++					      tbl_tx_filter_coef_rev4[4]);
++		return;
++	}
++
++	if (b43_current_band(dev->wl) == NL80211_BAND_5GHZ)
++		return;
++
++	b43_nphy_pa_set_tx_dig_filter(dev, 0x186,
++				      tbl_tx_filter_coef_rev4[3]);
++	if (dev->phy.channel == 14)
++		b43_nphy_pa_set_tx_dig_filter(dev, 0x2C5,
++					      tbl_tx_filter_coef_rev4[6]);
++}
++
+ /* https://bcm-v4.sipsolutions.net/802.11/PHY/N/IpaSetTxDigiFilts */
+ static void b43_nphy_int_pa_set_tx_dig_filters(struct b43_wldev *dev)
+ {
+@@ -4961,6 +5006,9 @@
+ 			b43_nphy_pa_set_tx_dig_filter(dev, 0x186,
+ 						      tbl_tx_filter_coef_rev4[6]);
+ 	}
++
++	if (b43_nphy_radio_2057_rev12(dev))
++		b43_nphy_ipa_restore_tx_digi_filts(dev);
+ }
+ 
+ /* https://bcm-v4.sipsolutions.net/802.11/PHY/N/GetTxGain */
