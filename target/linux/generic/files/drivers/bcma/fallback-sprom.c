@@ -18,6 +18,7 @@
 #include <linux/of_platform.h>
 #include "fallback-sprom.h"
 
+/* 234 words: SPROM rev 8-10 use 220 of them, rev 11 fills all 234. */
 #define BCMA_FBS_MAX_SIZE 468
 
 /* SPROM Extraction */
@@ -357,19 +358,34 @@ static void sprom_extract_r8(struct ssb_sprom *out, const u16 *in)
 static int sprom_extract(struct bcma_fbs *priv, const u16 *in, u16 size)
 {
 	struct ssb_sprom *out = &priv->sprom;
+	u8 revision;
 
 	memset(out, 0, sizeof(*out));
 
-	out->revision = in[size - 1] & 0x00FF;
-	if (out->revision < 8 || out->revision > 11) {
+	revision = in[size - 1] & 0x00FF;
+	if (revision < 8 || revision > 11) {
 		dev_warn(priv->dev,
 			 "Unsupported SPROM revision %d detected."
 			 " Will extract v8\n",
-			 out->revision);
-		out->revision = 8;
+			 revision);
+		revision = 8;
 	}
 
-	sprom_extract_r8(out, in);
+	out->revision = revision;
+
+	/*
+	 * Rev 11 (BCM4352/BCM4360) moved every field after the header and
+	 * added the FEM/PA block, the per-chain power info and the TSSI
+	 * floors: reading it with the rev-8 extractor gives b43 a radio with
+	 * femctrl and rxgains of zero. The extractor is bcma's, where the
+	 * target kernel patch provides it.
+	 */
+#if IS_ENABLED(CONFIG_BCMA_SPROM_REV11)
+	if (revision == 11)
+		bcma_sprom_extract_r11(out, in);
+	else
+#endif
+		sprom_extract_r8(out, in);
 
 	return 0;
 }
