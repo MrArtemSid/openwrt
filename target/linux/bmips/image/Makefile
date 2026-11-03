@@ -17,6 +17,8 @@ DEVICE_VARS += CFE_WFI_FLAGS CFE_WFI_VERSION
 DEVICE_VARS += CHIP_ID DEVICE_LOADADDR
 DEVICE_VARS += FLASH_MB IMAGE_OFFSET
 DEVICE_VARS += SERCOMM_FSVER SERCOMM_HWVER SERCOMM_SWVER
+DEVICE_VARS += TPLINK_HWID TPLINK_HWREV TPLINK_HWREVADD
+DEVICE_VARS += TPLINK_HVERSION TPLINK_FLASHLAYOUT TPLINK_CRC_OFFSET
 
 define Build/Compile
 	rm -rf $(KDIR)/relocate
@@ -268,6 +270,39 @@ define Build/cfe-wfi-tag
 	mv $@.new $@
 endef
 
+# TP-Link uses its own header on top of the CFE kernel/rootfs layout. The
+# kernel is a bare lzma stream prefixed with the 12 byte CFE header
+# (load address, entry point, length), the rootfs is squashfs.
+define Build/cfe-kernel-header
+	$(TOPDIR)/scripts/cfe-bin-header.py \
+		--input-file $@ \
+		--output-file $@-tmp \
+		--load-addr $(if $(DEVICE_LOADADDR),$(DEVICE_LOADADDR),$(LOADER_ENTRY)) \
+		--entry-addr $(if $(DEVICE_LOADADDR),$(DEVICE_LOADADDR),$(LOADER_ENTRY))
+	mv $@-tmp $@
+endef
+
+define Build/tplink-bcm63xx-image
+	-$(STAGING_DIR_HOST)/bin/mktplinkfw2 \
+		-H $(TPLINK_HWID) -W $(TPLINK_HWREV) \
+		-w $(TPLINK_HWREVADD) -F "$(TPLINK_FLASHLAYOUT)" \
+		-T $(TPLINK_HVERSION) -V "ver. 2.0" \
+		-L $(KERNEL_LOADADDR) -E $(LOADER_ENTRY) \
+		-a 0x4 -s \
+		-k $(IMAGE_KERNEL) -r $(IMAGE_ROOTFS) -o $@.new $(1) \
+	&& cat $@.new >> $@ && rm -rf $@.new || rm -f $@
+endef
+
+# The CFE computes the checksum over everything from the kernel start up to
+# rootfs_ofs + rootfs_len, which is one block past the rootfs on images made
+# by mktplinkfw2 (it stores rootfs_ofs relative to the header, while CFE
+# treats it as relative to the kernel). Pad the image by one block so that
+# range is always inside the written data.
+define Build/tplink-bcm63xx-crc
+	dd if=/dev/zero bs=512 count=1 >> $@
+	$(TOPDIR)/scripts/cfe-tplink-crcfix.py $@ $(TPLINK_CRC_OFFSET)
+endef
+
 ### Device scripts ###
 define Device/Default
   PROFILES = Default $$(DEVICE_NAME)
@@ -315,6 +350,23 @@ define Device/bcm63xx-cfe-uboot
   IMAGE/sysupgrade.bin := cfe-bin-uboot | pad-to $$$$$$$$(($$(BLOCKSIZE))) | \
     append-kernel | pad-to $$$$$$$$(($$(BLOCKSIZE))) | \
     append-rootfs | append-metadata
+endef
+
+# TP-Link images: the factory bootloader checks the hardware id in the
+# TP-Link header, so the kernel and rootfs have to be wrapped into it.
+# Only a sysupgrade image is built, the CFE partition is left untouched.
+define Device/bcm63xx-tplink
+  FILESYSTEMS := squashfs
+  DEVICE_VENDOR := TP-Link
+  KERNEL := kernel-bin | append-dtb | relocate-kernel | lzma | cfe-kernel-header
+  IMAGES := sysupgrade.bin
+  IMAGE/sysupgrade.bin := tplink-bcm63xx-image | tplink-bcm63xx-crc | append-metadata
+  TPLINK_HWID := 0x0
+  TPLINK_HWREV := 0x1
+  TPLINK_HWREVADD := 0x0
+  TPLINK_HVERSION := 3
+  TPLINK_FLASHLAYOUT :=
+  TPLINK_CRC_OFFSET := 0x98
 endef
 
 # CFE expects a single JFFS2 partition with cferam and kernel. However,
