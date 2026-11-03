@@ -27,6 +27,10 @@ sagem,fast-3864-op)
 	ucidef_set_led_netdev "wan_link" "WAN_LINK" "amber:wan" "wan" "link"
 	ucidef_set_led_netdev "wan_act" "WAN_ACT" "green:wan" "wan" "rx tx"
 	;;
+tplink,archer-vr400-v1)
+	ucidef_set_led_usbport "usb" "USB" "green:usb" "usb1-port1"
+	ucidef_set_led_netdev "wan" "WAN" "green:wan" "wan"
+	;;
 esac
 
 board_config_flush
