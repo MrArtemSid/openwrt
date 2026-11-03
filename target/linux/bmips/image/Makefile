@@ -289,14 +289,26 @@ endef
 # builds the tag and the layout, the alignment is the erase block size
 # because mtdsplit_tplink only accepts a squashfs on a partition erase block
 # boundary.
+#
+# The rootfs is padded up to that boundary and terminated with the jffs2
+# end-of-filesystem marker: mtdsplit_squashfs starts rootfs_data on the first
+# erase block after the squashfs, and fstools only formats a volume which
+# begins with 0xdeadc0de. Without the marker the overlay area still holds the
+# previous (stock) jffs2, whose blocks are not erased by the image write, and
+# mount_root falls back to a RAM overlay.
+define Build/tplink-cfe-pad-rootfs
+	$(CP) $(IMAGE_ROOTFS) $@.rootfs
+	$(STAGING_DIR_HOST)/bin/padjffs2 $@.rootfs $$(($(BLOCKSIZE) / 1024))
+endef
+
 define Build/tplink-cfe-image
 	-$(STAGING_DIR_HOST)/bin/mktplinkfw2 \
 		-H $(TPLINK_HWID) -W $(TPLINK_HWREV) \
 		-w $(TPLINK_HWREVADD) -F "$(TPLINK_FLASHLAYOUT)" \
 		-T $(TPLINK_HVERSION) -V "ver. 2.0" \
 		-L $(KERNEL_LOADADDR) -E $(LOADER_ENTRY) \
-		-a $(BLOCKSIZE) -k $(IMAGE_KERNEL) -r $(IMAGE_ROOTFS) -o $@.new -s \
-	&& cat $@.new >> $@ && rm -rf $@.new || rm -f $@
+		-a $(BLOCKSIZE) -k $(IMAGE_KERNEL) -r $@.rootfs -o $@.new -s \
+	&& cat $@.new >> $@ && rm -rf $@.new $@.rootfs || rm -f $@ $@.rootfs
 endef
 
 # Rewrite rootfs_ofs to the value the CFE and mtdsplit_tplink expect, then
@@ -376,11 +388,11 @@ define Device/bcm63xx-tplink
   DEVICE_VENDOR := TP-Link
   KERNEL := kernel-bin | append-dtb | relocate-kernel | lzma | cfe-kernel-header
   IMAGES := cfe-kernel.bin cfe-rootfs.bin sysupgrade.bin
-  IMAGE/cfe-kernel.bin := tplink-cfe-image | \
+  IMAGE/cfe-kernel.bin := tplink-cfe-pad-rootfs | tplink-cfe-image | \
     tplink-cfe-checksum | tplink-cfe-extract kernel
-  IMAGE/cfe-rootfs.bin := tplink-cfe-image | \
+  IMAGE/cfe-rootfs.bin := tplink-cfe-pad-rootfs | tplink-cfe-image | \
     tplink-cfe-checksum | tplink-cfe-extract rootfs
-  IMAGE/sysupgrade.bin := tplink-cfe-image | \
+  IMAGE/sysupgrade.bin := tplink-cfe-pad-rootfs | tplink-cfe-image | \
     tplink-cfe-checksum | append-metadata
   BLOCKSIZE := 0x10000
   TPLINK_HWID := 0x0
