@@ -282,25 +282,36 @@ define Build/cfe-kernel-header
 	mv $@-tmp $@
 endef
 
-define Build/tplink-bcm63xx-image
+# TP-Link CFE images. The stock CFE flashes two files: the "kernel" one, a
+# 0x200 byte TP-Link tag followed by the lzma kernel, is written to the start
+# of the firmware partition and has to be smaller than rootfs_ofs + 0x200;
+# the "rootfs" one is squashfs, written right behind the kernel. mktplinkfw2
+# builds the tag and the layout, the alignment is the erase block size
+# because mtdsplit_tplink only accepts a squashfs on a partition erase block
+# boundary.
+define Build/tplink-cfe-image
 	-$(STAGING_DIR_HOST)/bin/mktplinkfw2 \
 		-H $(TPLINK_HWID) -W $(TPLINK_HWREV) \
 		-w $(TPLINK_HWREVADD) -F "$(TPLINK_FLASHLAYOUT)" \
 		-T $(TPLINK_HVERSION) -V "ver. 2.0" \
 		-L $(KERNEL_LOADADDR) -E $(LOADER_ENTRY) \
-		-a 0x4 -s \
-		-k $(IMAGE_KERNEL) -r $(IMAGE_ROOTFS) -o $@.new $(1) \
+		-a $(BLOCKSIZE) -k $(IMAGE_KERNEL) -r $(IMAGE_ROOTFS) -o $@.new -s \
 	&& cat $@.new >> $@ && rm -rf $@.new || rm -f $@
 endef
 
-# The CFE computes the checksum over everything from the kernel start up to
-# rootfs_ofs + rootfs_len, which is one block past the rootfs on images made
-# by mktplinkfw2 (it stores rootfs_ofs relative to the header, while CFE
-# treats it as relative to the kernel). Pad the image by one block so that
-# range is always inside the written data.
-define Build/tplink-bcm63xx-crc
-	dd if=/dev/zero bs=512 count=1 >> $@
-	$(TOPDIR)/scripts/cfe-tplink-crcfix.py $@ $(TPLINK_CRC_OFFSET)
+# Rewrite rootfs_ofs to the value the CFE and mtdsplit_tplink expect, then
+# store the crc32 and md5 that the bootloader verifies.
+define Build/tplink-cfe-checksum
+	$(TOPDIR)/scripts/cfe-tplink-crcfix.py $@ $(TPLINK_CRC_OFFSET) \
+		--block-size $(BLOCKSIZE)
+endef
+
+# Split the image into the two files the CFE flashes: the tag and the kernel
+# padded up to the rootfs, and the squashfs itself.
+define Build/tplink-cfe-extract
+	$(TOPDIR)/scripts/cfe-tplink-crcfix.py $@ $(TPLINK_CRC_OFFSET) \
+		--block-size $(BLOCKSIZE) --extract $(1) --output $@.part
+	mv $@.part $@
 endef
 
 ### Device scripts ###
@@ -354,16 +365,24 @@ endef
 
 # TP-Link images: the factory bootloader checks the hardware id in the
 # TP-Link header, so the kernel and rootfs have to be wrapped into it.
-# sysupgrade.bin carries the fwtool trailer and is written by OpenWrt itself;
-# cfe.bin is the same image without it, because the md5 in the TP-Link header
-# covers the whole file and the trailer can only be the last thing in it.
+# There is no single image that both the CFE and sysupgrade can use: the CFE
+# flashes the kernel and the rootfs as two separate files, while sysupgrade
+# writes one file into the "firmware" partition from its first byte, which is
+# the tag. sysupgrade.bin is therefore the concatenation of both files plus
+# the fwtool trailer; cfe-kernel.bin and cfe-rootfs.bin are the two files for
+# the CFE itself.
 define Device/bcm63xx-tplink
   FILESYSTEMS := squashfs
   DEVICE_VENDOR := TP-Link
   KERNEL := kernel-bin | append-dtb | relocate-kernel | lzma | cfe-kernel-header
-  IMAGES := cfe.bin sysupgrade.bin
-  IMAGE/cfe.bin := tplink-bcm63xx-image | tplink-bcm63xx-crc
-  IMAGE/sysupgrade.bin := tplink-bcm63xx-image | tplink-bcm63xx-crc | append-metadata
+  IMAGES := cfe-kernel.bin cfe-rootfs.bin sysupgrade.bin
+  IMAGE/cfe-kernel.bin := tplink-cfe-image | \
+    tplink-cfe-checksum | tplink-cfe-extract kernel
+  IMAGE/cfe-rootfs.bin := tplink-cfe-image | \
+    tplink-cfe-checksum | tplink-cfe-extract rootfs
+  IMAGE/sysupgrade.bin := tplink-cfe-image | \
+    tplink-cfe-checksum | append-metadata
+  BLOCKSIZE := 0x10000
   TPLINK_HWID := 0x0
   TPLINK_HWREV := 0x1
   TPLINK_HWREVADD := 0x0
