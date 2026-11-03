@@ -296,6 +296,11 @@ endef
 # begins with 0xdeadc0de. Without the marker the overlay area still holds the
 # previous (stock) jffs2, whose blocks are not erased by the image write, and
 # mount_root falls back to a RAM overlay.
+#
+# The marker is the first word of rootfs_data, so the first format overwrites
+# it: the tag's rootfs_len and both checksums cover the padded squashfs only,
+# which cfe-tplink-crcfix.py takes care of. The CFE writes the rootfs file as
+# it is, so the marker still reaches flash.
 define Build/tplink-cfe-pad-rootfs
 	$(CP) $(IMAGE_ROOTFS) $@.rootfs
 	$(STAGING_DIR_HOST)/bin/padjffs2 $@.rootfs $$(($(BLOCKSIZE) / 1024))

@@ -24,11 +24,19 @@
 #  * crc32 at 0x94 or 0x98: inverted, big endian, over the bytes from the end
 #    of the tag up to rootfs_ofs + rootfs_len, which is everything from the
 #    kernel to the end of the rootfs;
-#  * md5sum1 at 0x40: the md5 of the whole image with the md5sum1 field
+#  * md5sum1 at 0x40: the md5 of the same range with the md5sum1 field
 #    replaced by a salt, the "boot" salt when boot_len is non-zero (this is
-#    what mktplinkfw2's get_md5() computes) and the "normal" one otherwise.
-#    It has to be written after the crc32, because writing the crc32 into the
-#    tag invalidates an md5 that was computed before it.
+#    what mktplinkfw2's get_md5() computes, with the length it wrote) and the
+#    "normal" one otherwise. It has to be written after the crc32, because
+#    writing the crc32 into the tag invalidates an md5 that was computed
+#    before it.
+#
+# The rootfs file, however, ends with the jffs2 end-of-filesystem marker that
+# padjffs2 appends behind the erase block aligned squashfs. That marker is
+# the first word of rootfs_data, so the first jffs2 format on the device
+# overwrites it, and both checksums have to stop in front of it: rootfs_len
+# is therefore the padded squashfs, and the CFE still writes the whole rootfs
+# file, marker included, because it flashes the file it was given.
 #
 # Nothing may follow the rootfs in a CFE-flashable image, except the
 # sysupgrade metadata trailer, which is appended after this script has run
@@ -55,6 +63,7 @@ SALT_NORMAL = bytes.fromhex('dcd73aa5c39598fbdcd9e7f40eae4737')
 SALT_BOOT = bytes.fromhex('8cef335fd5c5cefaac9c28dab2e90f42')
 
 SQUASHFS_MAGIC = b'hsqs'
+JFFS2_END_MARKER = bytes.fromhex('deadc0de')
 
 
 def get_u32(buf, offset):
@@ -91,8 +100,50 @@ def fix_rootfs_offset(buf, block_size):
     return part_ofs
 
 
-def checksum_header(buf, part_ofs, crc_offset):
-    rootfs_len = get_u32(buf, ROOTFS_LEN_OFFSET)
+def rootfs_length(buf, part_ofs, block_size):
+    """Length of the rootfs that the checksums have to cover.
+
+    mktplinkfw2 stores the size of the rootfs file, but that file ends with
+    the jffs2 end-of-filesystem marker padjffs2 appends behind the erase block
+    aligned squashfs. The marker is the first word of rootfs_data and the
+    first jffs2 format overwrites it, so a checksum that covers it stops
+    matching as soon as the overlay has been formatted. Cover the padded
+    squashfs only: the marker therefore has to sit exactly on the erase block
+    boundary that mtdsplit_squashfs uses as the start of rootfs_data.
+    """
+    length = get_u32(buf, ROOTFS_LEN_OFFSET)
+    avail = len(buf) - part_ofs
+
+    if length > avail:
+        sys.exit("rootfs_len 0x%x reaches past the end of the rootfs part "
+                 "(0x%x), wrong image?" % (length, avail))
+
+    if length + 4 <= avail and \
+       buf[part_ofs + length:part_ofs + length + 4] == JFFS2_END_MARKER:
+        # Already rewritten by an earlier run of this script.
+        pass
+    elif length >= 4 and \
+            buf[part_ofs + length - 4:part_ofs + length] == JFFS2_END_MARKER:
+        length -= 4
+
+    if length % block_size:
+        sys.exit("rootfs_len 0x%x is not a multiple of the erase block size "
+                 "0x%x, is the rootfs padded to it?" % (length, block_size))
+
+    if buf[part_ofs:part_ofs + 4] == SQUASHFS_MAGIC:
+        bytes_used = struct.unpack('<Q', buf[part_ofs + 0x28:
+                                           part_ofs + 0x30])[0]
+        rootfs_data = (bytes_used + block_size - 1) & ~(block_size - 1)
+        if length > rootfs_data:
+            sys.exit("rootfs_len 0x%x covers 0x%x bytes of rootfs_data "
+                     "(starts at 0x%x), the checksums would stop matching "
+                     "after the first jffs2 format"
+                     % (length, length - rootfs_data, rootfs_data))
+
+    return length
+
+
+def checksum_header(buf, part_ofs, rootfs_len, crc_offset):
     end = part_ofs + rootfs_len
     if end > len(buf):
         sys.exit("rootfs ends at 0x%x, past the end of the image (0x%x)"
@@ -100,10 +151,17 @@ def checksum_header(buf, part_ofs, crc_offset):
     set_u32(buf, crc_offset, invertcrc(buf[CFE_HEADER_SIZE:end]))
 
 
-def checksum_md5(buf):
+def checksum_md5(buf, end):
+    """md5 over the image the tag describes, i.e. without the tail marker.
+
+    mktplinkfw2's get_md5() hashes the buffer it wrote, which is the tag, the
+    kernel and the rootfs file; the CFE hashes the file it was given and the
+    bootloader compares the field against the image it read. Both lengths are
+    the one from the tag, so the md5 has to stop where the crc32 stops.
+    """
     boot_len = get_u32(buf, BOOT_LEN_OFFSET)
     salt = SALT_BOOT if boot_len else SALT_NORMAL
-    tmp = bytearray(buf)
+    tmp = bytearray(buf[:end])
     tmp[MD5SUM1_OFFSET:MD5SUM1_OFFSET + MD5SUM1_LEN] = salt
     buf[MD5SUM1_OFFSET:MD5SUM1_OFFSET + MD5SUM1_LEN] = \
         hashlib.md5(bytes(tmp)).digest()
@@ -133,8 +191,10 @@ args.cfeimage_file.seek(0, os.SEEK_SET)
 buf = bytearray(args.cfeimage_file.read())
 
 part_ofs = fix_rootfs_offset(buf, args.block_size)
-checksum_header(buf, part_ofs, args.crc_offset)
-checksum_md5(buf)
+rootfs_len = rootfs_length(buf, part_ofs, args.block_size)
+set_u32(buf, ROOTFS_LEN_OFFSET, rootfs_len)
+checksum_header(buf, part_ofs, rootfs_len, args.crc_offset)
+checksum_md5(buf, part_ofs + rootfs_len)
 
 args.cfeimage_file.seek(0, os.SEEK_SET)
 args.cfeimage_file.write(buf)
@@ -142,4 +202,6 @@ args.cfeimage_file.write(buf)
 if args.extract == 'kernel':
     args.output.write(buf[0:part_ofs])
 elif args.extract == 'rootfs':
-    args.output.write(buf[part_ofs:part_ofs + get_u32(buf, ROOTFS_LEN_OFFSET)])
+    # The CFE flashes the rootfs file as it is, so keep the jffs2 end marker:
+    # it has to reach flash to make fstools format the overlay area.
+    args.output.write(buf[part_ofs:])
