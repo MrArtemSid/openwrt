@@ -129,6 +129,25 @@ endef
 
 $(eval $(call BuildPackage,broadcom-4360-sprom))
 
+# BCM4360 Fallback SPROM for the TP-Link Archer VR400 v1 (5 GHz radio)
+#
+# The board's SROM is not in the OTP: the stock firmware loads this 468-byte
+# rev 11 image from /etc/wlan/bcm4352_map.bin. Taken verbatim from the vendor
+# GPL release (4.16L.03, bcmdrivers/broadcom/net/wl/impl20/bcm4352_map.bin).
+define Package/broadcom-4360-vr400-sprom
+  $(Package/broadcom-sprom-default)
+  TITLE:=BCM4360 Fallback SPROM for the TP-Link Archer VR400 v1
+endef
+
+define Package/broadcom-4360-vr400-sprom/install
+	$(INSTALL_DIR) $(1)/lib/firmware/brcm
+	$(INSTALL_DATA) \
+		./files/bcm4360-vr400-sprom.bin \
+		$(1)/lib/firmware/brcm/
+endef
+
+$(eval $(call BuildPackage,broadcom-4360-vr400-sprom))
+
 # BCM6362 Fallback SPROM
 define Package/broadcom-6362-sprom
   $(Package/broadcom-sprom-default)
