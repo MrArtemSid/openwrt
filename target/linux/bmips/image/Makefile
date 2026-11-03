@@ -354,12 +354,15 @@ endef
 
 # TP-Link images: the factory bootloader checks the hardware id in the
 # TP-Link header, so the kernel and rootfs have to be wrapped into it.
-# Only a sysupgrade image is built, the CFE partition is left untouched.
+# sysupgrade.bin carries the fwtool trailer and is written by OpenWrt itself;
+# cfe.bin is the same image without it, because the md5 in the TP-Link header
+# covers the whole file and the trailer can only be the last thing in it.
 define Device/bcm63xx-tplink
   FILESYSTEMS := squashfs
   DEVICE_VENDOR := TP-Link
   KERNEL := kernel-bin | append-dtb | relocate-kernel | lzma | cfe-kernel-header
-  IMAGES := sysupgrade.bin
+  IMAGES := cfe.bin sysupgrade.bin
+  IMAGE/cfe.bin := tplink-bcm63xx-image | tplink-bcm63xx-crc
   IMAGE/sysupgrade.bin := tplink-bcm63xx-image | tplink-bcm63xx-crc | append-metadata
   TPLINK_HWID := 0x0
   TPLINK_HWREV := 0x1
