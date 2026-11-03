@@ -6,7 +6,7 @@ PKG_NAME:=broadcom-sprom
 PKG_SOURCE_DATE:=2023-04-27
 PKG_SOURCE_VERSION:=d36f7fcb37711106a3a2652b576436cb09aa5b6f
 PKG_MIRROR_HASH:=fce49b1deb40e336fa3cceca7d6c1a062e38ca3c206240bd0acb6c62e3f58ca6
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/openwrt/broadcom-sprom.git
@@ -162,6 +162,32 @@ define Package/broadcom-6362-sprom/install
 endef
 
 $(eval $(call BuildPackage,broadcom-6362-sprom))
+
+# BCM63268 Fallback SPROM
+#
+# The on-chip 2.4 GHz WLAN of the BCM63268 (BCM63167) needs a rev 8 SPROM
+# image as well. Unlike the BCM6362 image shipped in the upstream
+# broadcom-sprom repository, this one is taken from the OEM WLAN package of
+# a real BCM63268 board (TP-Link Archer VR400 v1, target 963268GW), because
+# the two blobs differ in the fields that actually drive the radio: PA
+# calibration tables (words 0xC0..0xFE), boardrev, antgain and the GPIO
+# control words - i.e. they are per-board, not per-SoC, and are not
+# interchangeable. The last word carries the rev 8 / CRC8 byte pair; the
+# kernel bcma fallback path reads only the revision byte and does not
+# verify the CRC. The blob is the unmodified first 440 bytes of the OEM
+# bcm6362_map.bin_save (448 bytes, 4 trailing zero words).
+define Package/broadcom-63268-sprom
+  $(Package/broadcom-sprom-default)
+  TITLE:=BCM63268 Fallback SPROM
+endef
+
+define Package/broadcom-63268-sprom/install
+	$(INSTALL_DIR) $(1)/lib/firmware/brcm
+	$(INSTALL_DATA) ./files/bcm63268-sprom.bin \
+		$(1)/lib/firmware/brcm/
+endef
+
+$(eval $(call BuildPackage,broadcom-63268-sprom))
 
 # BCM43112 Fallback SPROM
 define Package/broadcom-43112-sprom
