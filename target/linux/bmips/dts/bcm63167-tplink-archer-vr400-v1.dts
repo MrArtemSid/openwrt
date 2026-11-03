@@ -61,7 +61,7 @@
 &ethernet {
 	status = "okay";
 
-	nvmem-cells = <&macaddr_cfe_6a0>;
+	nvmem-cells = <&macaddr_cferom_6a0 0>;
 	nvmem-cell-names = "mac-address";
 };
 
@@ -90,21 +90,31 @@
 					#address-cells = <1>;
 					#size-cells = <1>;
 
-					macaddr_cfe_6a0: macaddr@6a0 {
+					macaddr_cferom_6a0: macaddr@6a0 {
+						compatible = "mac-base";
 						reg = <0x6a0 0x6>;
+						#nvmem-cell-cells = <1>;
 					};
 				};
 			};
 
+			/*
+			 * TP-Link image (0x200 byte header + BCM payload) plus the
+			 * 16 MiB flash layout of the stock firmware:
+			 *   cfe    0x000000 - 0x020000   (NVRAM_DATA @0x580, MAC @0x6a0)
+			 *   linux  0x020000 - 0xfc0000
+			 *   nvram  0xfc0000 - 0x1000000  (PSI 48 KiB @0xff4000,
+			 *                                 scratch 8 KiB @0xff2000)
+			 */
 			partition@20000 {
 				label = "firmware";
 				compatible = "tplink,firmware";
-				reg = <0x020000 0xfd0000>;
+				reg = <0x020000 0xfa0000>;
 			};
 
-			partition@ff0000 {
+			partition@fc0000 {
 				label = "nvram";
-				reg = <0xff0000 0x010000>;
+				reg = <0xfc0000 0x040000>;
 			};
 		};
 	};
