@@ -152,6 +152,7 @@ define Device/tplink_archer-vr400-v1
   TPLINK_HWREVADD := 0x0
   TPLINK_FLASHLAYOUT := 16Mqca
   DEVICE_PACKAGES := $(USB2_PACKAGES) \
+    b43-firmware-bcm63268 \
     kmod-b43 \
     kmod-bcma \
     kmod-bcm6362-wlan-shim \
