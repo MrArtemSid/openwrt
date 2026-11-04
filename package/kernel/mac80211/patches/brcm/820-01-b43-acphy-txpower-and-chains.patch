@@ -1,0 +1,618 @@
+From: MrArtemSid <artem.sid.key@gmail.com>
+Subject: [PATCH] b43: AC-PHY: honour the TX power limit and let the user pick the chains
+
+Two ways to run the BCM4352 cooler, both following what userspace already
+says and neither changing the default behaviour of the driver.
+
+1) TX power. mac80211 hands the driver the ceiling in conf->power_level
+   (`iw dev phy0-ap0 set txpower fixed 1000`), and b43_phy_ac_reg_ceiling()
+   already folds it into the SROM limit, the regulatory ceiling and the
+   per-core target written to 0x0646[7:0]. It does not reach the antenna,
+   because the TX power control loop of this PHY is open: the captured
+   vendor driver writes the same target cold and hot, so nothing measures
+   the output against it, and what sets the level is the open-loop gain
+   ladder -- b43_phy_ac_txpwr_by_index() at the fixed calibration index
+   0x40 -- which stayed put.
+
+   b43_phy_ac_txpwr_backoff_write() now takes the same distance off the
+   baseband multiplier (table 0x0c at 0x63/0x73 + 4 * core) when the last
+   op of the switch, b43_phy_ac_txpwr_adjust(), writes the target. The
+   multiplier is amplitude-linear, so 10^(-b/20) is exactly b dB less
+   output, with the PA gain codes left as calibrated, and the readback is
+   logged for verification. The distance is capped at 24 dB, where the 8-bit
+   multiplier runs out of resolution.
+
+2) Chains. cfg80211's set_antenna now means something on this PHY: one bit
+   per chain, TX and RX may differ, and the masks are validated against the
+   SROM's wired set.
+
+   The TX mask goes into the microcode's TX core table (SHM 0x05d4-0x05dc)
+   under the running interface -- the same two writes thermal throttling
+   makes -- and a one-chain set also drops every rate to one spatial stream
+   (b43_txhdr_ac_one_stream()), since one PA cannot carry two.
+
+   The RX mask narrows coremask, which the calibration, the per-core loops
+   and the RF core quiesce all follow, so it lands at the next bring-up.
+   b43_modparam_ac_chains (low nibble TX, high nibble RX) does the same at
+   probe, where the HT/VHT capabilities are built, so 1x1 also gets the
+   right stream counts advertised: b43 --ac_chains=0x11.
+
+Both paths default to no limit and every wired chain, i.e. exactly the
+behaviour before this patch.
+
+Signed-off-by: MrArtemSid <artem.sid.key@gmail.com>
+---
+diff --git a/drivers/net/wireless/broadcom/b43/main.c b/drivers/net/wireless/broadcom/b43/main.c
+index 3478e36..7e69250 100644
+--- a/drivers/net/wireless/broadcom/b43/main.c
++++ b/drivers/net/wireless/broadcom/b43/main.c
+@@ -38,6 +38,9 @@
+ #include "main.h"
+ #include "debugfs.h"
+ #include "phy_common.h"
++#ifdef CPTCFG_B43_PHY_AC
++#include "phy_ac.h"
++#endif
+ #include "phy_g.h"
+ #include "phy_n.h"
+ #include "dma.h"
+@@ -120,6 +123,21 @@ static int modparam_allhwsupport = 1;
+ module_param_named(allhwsupport, modparam_allhwsupport, int, 0444);
+ MODULE_PARM_DESC(allhwsupport, "Enable support for all hardware (even it if overlaps with the brcmsmac driver)");
+ 
++/*
++ * Chain selection for the AC-PHY, low nibble TX, high nibble RX, one bit per
++ * chain, 0 = every chain the SROM wires. cfg80211's set_antenna
++ * (`iw dev phyX-ap0 set antenna <tx> <rx>`) sets the same masks at run time
++ * and survives a down/up; this parameter is for the case where the HT/VHT
++ * capabilities have to be narrowed too, which only happens when the
++ * interfaces are registered, i.e. at probe.
++ *
++ * 0x33 is the stock 2x2, 0x11 one chain on core 0, 0x13 one chain TX and two
++ * RX. A mask naming a chain the SROM does not wire is ignored.
++ */
++static int b43_modparam_ac_chains;
++module_param_named(ac_chains, b43_modparam_ac_chains, int, 0444);
++MODULE_PARM_DESC(ac_chains, "AC-PHY chain masks, low nibble TX, high nibble RX (0=all wired)");
++
+ #ifdef CPTCFG_B43_BCMA
+ static const struct bcma_device_id b43_bcma_tbl[] = {
+ 	BCMA_CORE(BCMA_MANUF_BCM, BCMA_CORE_80211, 0x11, BCMA_ANY_CLASS),
+@@ -6934,7 +6952,28 @@ static int b43_op_set_antenna(struct ieee80211_hw *hw, int radio_idx,
+ 			      u32 tx_ant, u32 rx_ant)
+ {
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+-	struct b43_wldev *dev = wl->current_dev;
++	struct b43_wldev *dev;
++
++	/*
++	 * The AC-PHY has real per-chain control: the masks name chains, not
++	 * diversity inputs, and TX and RX may differ. Everything else keeps
++	 * the single-antenna selection below.
++	 */
++	mutex_lock(&wl->mutex);
++	dev = wl->current_dev;
++#ifdef CPTCFG_B43_PHY_AC
++	if (dev && dev->phy.type == B43_PHYTYPE_AC) {
++		int err = b43_phy_ac_set_antenna(dev, tx_ant, rx_ant);
++
++		mutex_unlock(&wl->mutex);
++		return err;
++	}
++#endif
++
++	if (!dev) {
++		mutex_unlock(&wl->mutex);
++		return -ENODEV;
++	}
+ 
+ 	if (tx_ant == 1 && rx_ant == 1) {
+ 		dev->tx_antenna = B43_ANTENNA0;
+@@ -6949,9 +6988,11 @@ static int b43_op_set_antenna(struct ieee80211_hw *hw, int radio_idx,
+ 		dev->rx_antenna = B43_ANTENNA_DEFAULT;
+ 	}
+ 	else {
++		mutex_unlock(&wl->mutex);
+ 		return -EINVAL;
+ 	}
+ 
++	mutex_unlock(&wl->mutex);
+ 	return 0;
+ }
+ 
+@@ -6962,6 +7003,25 @@ static int b43_op_get_antenna(struct ieee80211_hw *hw, int radio_idx,
+ 	struct b43_wl *wl = hw_to_b43_wl(hw);
+ 	struct b43_wldev *dev = wl->current_dev;
+ 
++	if (!dev) {
++		*tx_ant = *rx_ant = 0;
++		return -ENODEV;
++	}
++
++#ifdef CPTCFG_B43_PHY_AC
++	if (dev->phy.type == B43_PHYTYPE_AC) {
++		u16 wired = dev->dev->bus_sprom->rxchain & 0x07;
++
++		if (!wired)
++			wired = 0x03;
++		*tx_ant = dev->phy.ac_tx_chain_mask ?
++			  dev->phy.ac_tx_chain_mask : wired;
++		*rx_ant = dev->phy.ac_rx_chain_mask ?
++			  dev->phy.ac_rx_chain_mask : wired;
++		return 0;
++	}
++#endif
++
+ 	switch (dev->tx_antenna) {
+ 	case B43_ANTENNA0:
+ 		*tx_ant = 1; *rx_ant = 1; break;
+@@ -7183,6 +7243,25 @@ static void b43_ac_set_ht_vht_cap(struct b43_wldev *dev,
+ 		chains = 0x03;
+ 	if (!txchains)
+ 		txchains = chains;
++
++	/*
++	 * The chain selection the user made (b43_modparam_ac_chains at probe,
++	 * `iw dev ... set antenna` afterwards) has to be in the advertised
++	 * capabilities too, or a peer would be told about streams the PHY will
++	 * not carry. This runs once per probe, from b43_wireless_core_attach(),
++	 * so a selection made at run time reaches the beacon at the next
++	 * reload.
++	 */
++	if (dev->phy.ac_rx_chain_mask) {
++		chains &= dev->phy.ac_rx_chain_mask;
++		if (!chains)
++			chains = 0x01;
++	}
++	if (dev->phy.ac_tx_chain_mask) {
++		txchains &= dev->phy.ac_tx_chain_mask;
++		if (!txchains)
++			txchains = chains;
++	}
+ 	nss = hweight8(chains);
+ 	tx_nss = hweight8(txchains);
+ 
+@@ -7501,6 +7580,32 @@ static int b43_wireless_core_attach(struct b43_wldev *dev)
+ 	err = b43_validate_chipaccess(dev);
+ 	if (err)
+ 		goto err_phy_free;
++	/*
++	 * Chain selection from the module parameter, before the bands are
++	 * built: the HT/VHT capabilities below take their stream counts from
++	 * it, and they are set once per probe. A selection made later through
++	 * cfg80211 lands in the same fields; see b43_phy_ac_set_antenna().
++	 */
++	if (phy->type == B43_PHYTYPE_AC && b43_modparam_ac_chains) {
++		u8 wired = dev->dev->bus_sprom->rxchain & 0x07;
++		u8 tx = b43_modparam_ac_chains & 0x0f;
++		u8 rx = (b43_modparam_ac_chains >> 4) & 0x0f;
++
++		if (!wired)
++			wired = 0x03;
++		if (tx & ~wired || rx & ~wired || !tx || !rx)
++			b43warn(wl,
++				"ac_chains=0x%x names a chain the SROM does not wire (rxchain 0x%x), ignored\n",
++				b43_modparam_ac_chains, wired);
++		else if (tx != wired || rx != wired) {
++			phy->ac_tx_chain_mask = tx;
++			phy->ac_rx_chain_mask = rx;
++			b43info(wl,
++				"AC-PHY: chains from ac_chains: TX 0x%x, RX 0x%x\n",
++				tx, rx);
++		}
++	}
++
+ 	err = b43_setup_bands(dev, have_2ghz_phy, have_5ghz_phy);
+ 	if (err)
+ 		goto err_phy_free;
+diff --git a/drivers/net/wireless/broadcom/b43/phy_ac.c b/drivers/net/wireless/broadcom/b43/phy_ac.c
+index 4012cd7..72827ee 100644
+--- a/drivers/net/wireless/broadcom/b43/phy_ac.c
++++ b/drivers/net/wireless/broadcom/b43/phy_ac.c
+@@ -912,6 +912,23 @@ static u16 b43_phy_ac_throttle_chain(struct b43_wldev *dev)
+ 	return b43_phy_ac_chain_mask(tx ? tx : coremask, 1);
+ }
+ 
++/*
++ * The chains TX uses: the user's selection inside the wired set, one chain
++ * under thermal throttling whatever the selection says. RX keeps its own
++ * mask, applied to ac->coremask when the PHY is brought up (probe_cores).
++ */
++static u16 b43_phy_ac_tx_mask(struct b43_wldev *dev)
++{
++	struct b43_phy_ac *ac = dev->phy.ac;
++	u16 mask = ac->coremask;
++
++	if (ac->thermal_throttled)
++		return b43_phy_ac_throttle_chain(dev);
++	if (dev->phy.ac_tx_chain_mask)
++		mask &= dev->phy.ac_tx_chain_mask;
++	return mask ? mask : ac->coremask;
++}
++
+ /* The pair @site writes on 0x05d6/0x05d8, into @out. */
+ static void b43_phy_ac_chain_pair(struct b43_wldev *dev,
+ 				  enum b43_phy_ac_chain_site site,
+@@ -924,8 +941,14 @@ static void b43_phy_ac_chain_pair(struct b43_wldev *dev,
+ 	u16 level = b43_phy_ac_local_max(ac, width);
+ 	int board, limit, antgain;
+ 
+-	if (ac->thermal_throttled) {
+-		out[0] = out[1] = b43_phy_ac_throttle_chain(dev);
++	/*
++	 * A chain set the user picked is a decision, not a power trade-off:
++	 * every rate class takes it as it is, the way the throttled path
++	 * takes its one chain, instead of the count the regulatory headroom
++	 * would choose.
++	 */
++	if (ac->thermal_throttled || dev->phy.ac_tx_chain_mask) {
++		out[0] = out[1] = b43_phy_ac_tx_mask(dev);
+ 		return;
+ 	}
+ 	out[0] = out[1] = ac->coremask;
+@@ -957,8 +980,7 @@ static void b43_phy_ac_chainmask_block(struct b43_wldev *dev,
+ 				       enum b43_phy_ac_chain_site site)
+ {
+ 	u16 *txcore = dev->phy.ac->txcore;
+-	u16 mask = dev->phy.ac->thermal_throttled ?
+-		    b43_phy_ac_throttle_chain(dev) : dev->phy.ac->coremask;
++	u16 mask = b43_phy_ac_tx_mask(dev);
+ 	u16 pair[2];
+ 	unsigned int i;
+ 
+@@ -974,6 +996,15 @@ static void b43_phy_ac_chainmask_block(struct b43_wldev *dev,
+ 	for (i = 0; i <= B43_PHY_AC_TXCORE_NSTS1 + 1; i++)
+ 		b43_shm_write16(dev, B43_SHM_SHARED, B43_SHM_SH_TXCORE_AC + 2 * i,
+ 				txcore[i]);
++
++	/*
++	 * One chain means one stream: the TX path has to bring every MCS down
++	 * to one spatial stream, or the PLCP would announce streams no PA in
++	 * the set carries (b43_txhdr_ac_one_stream()).
++	 */
++	WRITE_ONCE(dev->phy.ac->tx_single_chain,
++		   hweight8((u8)mask) < 2 &&
++		   hweight8((u8)dev->phy.ac->coremask) > 1);
+ }
+ 
+ /*
+@@ -2068,6 +2099,114 @@ static void b43_phy_ac_txpwr_target_write(struct b43_wldev *dev)
+ 	}
+ }
+ 
++/*
++ * The transmitter's gain never follows the target: the power control loop of
++ * this PHY is open. b43_phy_ac_txpwr_recalc() and b43_phy_ac_txpwr_target_write()
++ * fold the SROM limit, the regulatory ceiling and the user's request
++ * (mac80211's conf->power_level, `iw dev ... set txpower fixed`) into the
++ * target in 0x0646[7:0] per core, but nothing this driver runs measures the
++ * output against it -- the captured driver writes the same target cold and
++ * hot, which is what an open loop looks like. What actually sets the level
++ * is the open-loop gain ladder: b43_phy_ac_txpwr_by_index() programs the
++ * entry of the calibrated table at index 0x40 and the baseband multiplier
++ * that goes with it, and it stays there.
++ *
++ * So the ceiling has to come off the gain by hand. The baseband multiplier
++ * (table 0x0c at 0x63/0x73 + 4 * core) is amplitude-linear, so scaling it by
++ * 10^(-b/20) lowers the output by b dB with the PA codes left as calibrated.
++ * The distance used is the same one the target is built from, so the two
++ * agree: the target says where the power loop should aim, this puts the gain
++ * there, and both follow iw txpower.
++ */
++static int b43_phy_ac_txpwr_backoff_qdb(struct b43_wldev *dev)
++{
++	struct b43_phy_ac *ac = dev->phy.ac;
++	int ceiling = ac->txpwr_calc_ceiling;
++	int maxp = ac->txpwr_maxp;
++
++	if (!maxp || !ceiling || ceiling >= maxp)
++		return 0;
++	return min_t(int, maxp - ceiling, B43_PHY_AC_TXPWR_BACKOFF_MAX_QDB);
++}
++
++/* 10^(-n * 0.5 dB / 20) in Q16, n = 0..48: the amplitude scale of n half-dB. */
++static const u32 b43_phy_ac_bbmult_scale[49] = {
++	0x10000, 0xf1ae, 0xe429, 0xd766, 0xcb59, 0xbff9, 0xb53c, 0xab19,
++	0xa186, 0x987d, 0x8ff6, 0x87e8, 0x804e, 0x7920, 0x725a, 0x6bf4,
++	0x65ea, 0x6037, 0x5ad5, 0x55c0, 0x50f4, 0x4c6d, 0x4827, 0x441d,
++	0x404e, 0x3cb5, 0x3950, 0x361b, 0x3314, 0x3039, 0x2d86, 0x2afa,
++	0x2893, 0x264e, 0x2429, 0x2223, 0x203a, 0x1e6d, 0x1cb9, 0x1b1e,
++	0x199a, 0x182b, 0x16d1, 0x158a, 0x1456, 0x1333, 0x1220, 0x111c,
++	0x1027,
++};
++
++/*
++ * Program the baseband multiplier of every active chain for the ceiling in
++ * force. Runs inside b43_phy_ac_txpwr_adjust(), right after the target is
++ * written and before the AFE gain block; that is the txpower adjust work
++ * b43_phy_ac_op_adjust_txpower() runs with the MAC suspended, the only place
++ * the target reaches 0x0646.
++ *
++ * The reference is the cell as the calibration left it, read once per tuned
++ * configuration (bbmult_ref, dropped by op_switch_channel() and zeroed with
++ * the rest of the struct in op_allocate()): the calibration writes those
++ * cells from its own measurements, so the table entry is not necessarily what
++ * is in them, and reading them again after a backoff would compound the
++ * attenuation over repeated adjusts.
++ */
++static void b43_phy_ac_txpwr_backoff_write(struct b43_wldev *dev)
++{
++	struct b43_phy_ac *ac = dev->phy.ac;
++	int backoff = b43_phy_ac_txpwr_backoff_qdb(dev);
++	unsigned int n, core;
++	u16 gate;
++	bool log = backoff != ac->txpwr_backoff_qdb;
++
++	n = (unsigned int)(backoff + 1) / 2;
++	if (n >= ARRAY_SIZE(b43_phy_ac_bbmult_scale))
++		n = ARRAY_SIZE(b43_phy_ac_bbmult_scale) - 1;
++
++	gate = b43_phy_ac_tbl_write_lock(dev);
++	for_each_set_bit(core, &ac->coremask, ac->num_cores) {
++		u16 cell = (u16)(0x0063 + 4 * core);
++		u32 scale = b43_phy_ac_bbmult_scale[n];
++		u16 base, scaled;
++		u16 lo = 0, hi = 0;
++
++		if (!ac->bbmult_ref_valid)
++			b43_actab_read_bulk(dev, 0x000c, cell, 16, 1,
++					    &ac->bbmult_ref[core]);
++		base = ac->bbmult_ref[core] & 0x00ff;
++		if (!base)
++			base = 1;
++
++		scaled = (u16)(((u32)base * scale + 0x8000) >> 16);
++		if (!scaled)
++			scaled = 1;
++
++		b43_actab_write_bulk(dev, 0x000c, cell, 16, 1, &scaled);
++		b43_actab_write_bulk(dev, 0x000c, (u16)(cell + 0x10), 16, 1,
++				     &scaled);
++		b43_actab_read_bulk(dev, 0x000c, cell, 16, 1, &lo);
++		b43_actab_read_bulk(dev, 0x000c, (u16)(cell + 0x10), 16, 1, &hi);
++		b43dbg(dev->wl,
++		       "phy-ac: txpwr backoff core %u: bbmult %u -> %u (read %u/%u)\n",
++		       core, base, scaled, lo & 0xff, hi & 0xff);
++	}
++	b43_phy_ac_tbl_write_unlock(dev, gate);
++	ac->bbmult_ref_valid = true;
++
++	if (log) {
++		ac->txpwr_backoff_qdb = backoff;
++		b43info(dev->wl,
++			"AC-PHY: TX power %d.%02d dB below the board maximum: %d.%02d dBm target, %d chain(s)\n",
++			backoff / 4, (backoff % 4) * 25,
++			ac->txpwr_calc_ceiling / 4,
++			(ac->txpwr_calc_ceiling % 4) * 25,
++			hweight8((u8)ac->coremask));
++	}
++}
++
+ /*
+  * est_pwr transfer function for one core, 128 entries.
+  *
+@@ -6248,6 +6387,13 @@ static void b43_phy_ac_txpwr_adjust(struct b43_wldev *dev)
+ 	 * bring-up.
+ 	 */
+ 	b43_phy_ac_tbl_write_unlock(dev, gate);
++
++	/*
++	 * The target 0x0646 written above is open-loop, so the baseband gain
++	 * has to be brought down to it by hand; see
++	 * b43_phy_ac_txpwr_backoff_write().
++	 */
++	b43_phy_ac_txpwr_backoff_write(dev);
+ 	b43_phy_ac_afe_gain_regs(dev, !(dev->phy.ac->status_mask &
+ 				       B43_PHY_AC_STATE_FIRST_BRINGUP));
+ 
+@@ -6544,6 +6690,21 @@ static void b43_phy_ac_probe_cores(struct b43_wldev *dev)
+ 	if (!ac->coremask)
+ 		ac->coremask = 3;
+ 
++	/*
++	 * The user's RX chain selection narrows the set the PHY is brought up
++	 * with: the calibration, the per-core loops and 0x05d4 all follow
++	 * this mask, and the silicon cores it drops are quiesced by
++	 * b43_phy_ac_rxcore_setstate(). A mask naming only unwired chains
++	 * cannot get here (set_antenna rejects it) but a bad one would leave
++	 * coremask 0, so fall back.
++	 */
++	if (dev->phy.ac_rx_chain_mask) {
++		u16 user = ac->coremask & dev->phy.ac_rx_chain_mask;
++
++		if (user)
++			ac->coremask = user;
++	}
++
+ 	b43dbg(dev->wl, "phy-ac: num_cores=%u coremask=0x%lx\n",
+ 	       ac->num_cores, ac->coremask);
+ }
+@@ -10886,6 +11047,13 @@ static int b43_phy_ac_op_switch_channel(struct b43_wldev *dev, unsigned int new_
+ 	if (!dev->mac_suspended)
+ 		b43_mac_suspend(dev);
+ 
++	/*
++	 * The calibration that follows rewrites the bbmult cells from its own
++	 * measurements, so the reference the TX power backoff scales is stale
++	 * from here on; b43_phy_ac_txpwr_backoff_write() reads it again.
++	 */
++	dev->phy.ac->bbmult_ref_valid = false;
++
+ 	/* 5 GHz: the channel table is the filter (unknown channels: -ESRCH). */
+ 
+ 	b43info(dev->wl, "phy-ac: set_channel ch%u (%u MHz) start\n",
+@@ -11384,6 +11552,63 @@ static int b43_phy_ac_op_switch_channel(struct b43_wldev *dev, unsigned int new_
+ 	return 0;
+ }
+ 
++/*
++ * Chain selection from cfg80211 (or the probe-time module parameter).
++ *
++ * The AC-PHY has two independent chain sets on the same two cores:
++ *
++ *  - TX: the microcode's TX core table in shared memory (0x05d4-0x05dc, one
++ *    cell per rate class, read by b43_txhdr_ac_cores()). It moves under the
++ *    running interface -- thermal throttling does exactly the same two
++ *    writes -- and every cell is a subset of the wired chains, so the rate
++ *    classes and the descriptors stay consistent.
++ *
++ *  - RX: ac->coremask, which the calibration, the per-core register loops and
++ *    the RF core quiesce all follow (b43_phy_ac_probe_cores()). It cannot
++ *    move without re-running those, so a narrower RX set is stored and lands
++ *    at the next bring-up (`ip link set ... down/up`, or the next rfkill
++ *    cycle). Until then the PHY keeps receiving on the chains it calibrated
++ *    for; the caps in the beacon follow the same mask from the next probe,
++ *    since b43_ac_set_ht_vht_cap() reads the SROM.
++ */
++int b43_phy_ac_set_antenna(struct b43_wldev *dev, u32 tx_ant, u32 rx_ant)
++{
++	struct b43_phy_ac *ac;
++	u16 wired = dev->dev->bus_sprom->rxchain & 0x07;
++	u16 tx = (u16)tx_ant & 0x07;
++	u16 rx = (u16)rx_ant & 0x07;
++
++	if (!wired)
++		wired = 0x03;
++	if (!tx || !rx || (tx & ~wired) || (rx & ~wired))
++		return -EINVAL;
++
++	dev->phy.ac_tx_chain_mask = tx == wired ? 0 : (u8)tx;
++	dev->phy.ac_rx_chain_mask = rx == wired ? 0 : (u8)rx;
++
++	ac = dev->phy.ac;
++	if (!ac || !ac->num_cores || b43_status(dev) < B43_STAT_STARTED ||
++	    !ac->tuned)
++		return 0;	/* no bring-up to touch: probe_cores() will */
++
++	/*
++	 * TX core table and the chain-mask cell next to it, under the same
++	 * bracket thermal throttling uses: MAC suspended, 0x00cc, 0x05d4.
++	 */
++	b43_mac_suspend(dev);
++	b43_phy_ac_bss_cc_update(dev, B43_PHY_AC_CHAIN_TXPWR);
++	b43_phy_ac_chainmask_block(dev, B43_PHY_AC_CHAIN_TXPWR);
++	b43_mac_enable(dev);
++
++	b43info(dev->wl,
++		"AC-PHY: TX chains 0x%x, RX chains 0x%x%s\n",
++		b43_phy_ac_tx_mask(dev), (unsigned int)ac->coremask,
++		dev->phy.ac_rx_chain_mask ?
++		" (RX from the next interface up)" : "");
++
++	return 0;
++}
++
+ static u16 b43_phy_ac_op_read(struct b43_wldev *dev, u16 reg)
+ {
+ 	if (B43_WARN_ON(reg == 0xFFFF))
+diff --git a/drivers/net/wireless/broadcom/b43/phy_ac.h b/drivers/net/wireless/broadcom/b43/phy_ac.h
+index 9e04d30..f59457c 100644
+--- a/drivers/net/wireless/broadcom/b43/phy_ac.h
++++ b/drivers/net/wireless/broadcom/b43/phy_ac.h
+@@ -589,6 +589,21 @@ struct b43_phy_ac {
+ 	u16 txpwr_calc_chan;
+ 	enum nl80211_chan_width txpwr_calc_width;
+ 	u16 txpwr_calc_ceiling;
++	/*
++	 * Gain backoff the baseband multiplier carries, quarter-dB: how far
++	 * the ceiling puts the target below the SROM maximum; see
++	 * b43_phy_ac_txpwr_backoff_write(). Only a log-rate cache, the write
++	 * itself is unconditional.
++	 */
++	int txpwr_backoff_qdb;
++	/*
++	 * The bbmult cells 0x63/0x73 + 4 * core as the calibration left them,
++	 * read once per tuned configuration and kept so that a second backoff
++	 * scales the calibrated value instead of the already cut one.
++	 */
++	u16 bbmult_ref[B43_PHY_AC_MAX_CORES];
++	bool bbmult_ref_valid;
++
+ 	/*
+ 	 * The TX power adjust that follows the channel switch computes its
+ 	 * pass under the 20-in-40/80 cap of the primary channel and the
+@@ -622,6 +637,15 @@ struct b43_phy_ac {
+ 	 * TX path without the lock.
+ 	 */
+ 	bool thermal_throttled;
++	/*
++	 * The chain mask the TX core table was last written with carries one
++	 * chain on a board with more: the TX path then has to announce one
++	 * stream (b43_txhdr_ac_one_stream()). Set by
++	 * b43_phy_ac_chainmask_block(), which every writer of that table goes
++	 * through, and read without the lock.
++	 */
++	bool tx_single_chain;
++
+ 	/* Last reading and the last calibration's, deg C. */
+ 	int temp;
+ 	int temp_cal;
+@@ -708,6 +732,16 @@ struct b43_phy_ac {
+ 
+ extern const struct b43_phy_operations b43_phyops_ac;
+ 
++/*
++ * Set the TX and RX chain masks from cfg80211's set_antenna (or from the
++ * ac_chains module parameter at probe). @tx_ant and @rx_ant are bitmasks over
++ * the SROM's wired chains, the order cfg80211 uses. The TX mask takes effect
++ * under the running interface, the RX one at the next bring-up: it is the RF
++ * core set the calibration runs for.
++ *
++ * Returns 0, or -EINVAL for a mask that names a chain the board does not wire.
++ */
++int b43_phy_ac_set_antenna(struct b43_wldev *dev, u32 tx_ant, u32 rx_ant);
+ 
+ bool b43_phy_ac_force_rf_sequence(struct b43_wldev *dev, u16 rf_seq);
+ 
+@@ -786,6 +820,12 @@ void b43_phy_ac_rxcal_afe_finalize_gain_luts(struct b43_wldev *dev);
+ 
+ /* Open-loop TX power; INDEX_DEFAULT is the captured fixed index. */
+ #define B43_PHY_AC_TXPWR_INDEX_DEFAULT	0x40
++/*
++ * Deepest gain backoff the TX power ceiling may ask for, quarter-dB. The
++ * baseband multiplier has 8 bits, so below about 24 dB of attenuation the
++ * product quantises to a handful of codes and the output steps get coarse.
++ */
++#define B43_PHY_AC_TXPWR_BACKOFF_MAX_QDB	96
+ void b43_phy_ac_txpwr_by_index(struct b43_wldev *dev, u8 idx);
+ 
+ void b43_phy_ac_rxgain_defaults_pulse(struct b43_wldev *dev);
+diff --git a/drivers/net/wireless/broadcom/b43/phy_common.h b/drivers/net/wireless/broadcom/b43/phy_common.h
+index 89ebea3..d38c6b4 100644
+--- a/drivers/net/wireless/broadcom/b43/phy_common.h
++++ b/drivers/net/wireless/broadcom/b43/phy_common.h
+@@ -284,6 +284,16 @@ struct b43_phy {
+ 	/* Hardware Power Control enabled? */
+ 	bool hardware_power_control;
+ 
++	/*
++	 * AC-PHY only: the chains the user selected through cfg80211's
++	 * set_antenna (or the ac_chains module parameter), as masks over the
++	 * chains the SROM wires. Zero means every wired chain. They live here,
++	 * not in struct b43_phy_ac, because that one is rebuilt from the SROM
++	 * on every interface up and the selection has to outlive it.
++	 */
++	u8 ac_tx_chain_mask;
++	u8 ac_rx_chain_mask;
++
+ 	/* The time (in absolute jiffies) when the next TX power output
+ 	 * check is needed. */
+ 	unsigned long next_txpwr_check_time;
+diff --git a/drivers/net/wireless/broadcom/b43/xmit.c b/drivers/net/wireless/broadcom/b43/xmit.c
+index deb6a6a..ac05639 100644
+--- a/drivers/net/wireless/broadcom/b43/xmit.c
++++ b/drivers/net/wireless/broadcom/b43/xmit.c
+@@ -751,7 +751,12 @@ static int b43_generate_txhdr_ac(struct b43_wldev *dev, u8 *_txhdr,
+ 	if (key)
+ 		len += key->icv_len;
+ 
+-	if (READ_ONCE(ac->thermal_throttled))
++	/*
++	 * One TX chain carries one stream, whether it is there for heat
++	 * (thermal throttling) or because the user asked for it
++	 * (b43_phy_ac_set_antenna()); see b43_phy_ac_chainmask_block().
++	 */
++	if (READ_ONCE(ac->thermal_throttled) || READ_ONCE(ac->tx_single_chain))
+ 		b43_txhdr_ac_one_stream(rates);
+ 	for (n = 1; n < B43_TXH_AC_RATES; n++) {
+ 		const struct ieee80211_tx_rate *t = &rates[n];
