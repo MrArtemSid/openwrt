@@ -1,0 +1,298 @@
+From: MrArtemSid <artem.sid.key@gmail.com>
+Subject: [PATCH] b43: nphy: optional TX bring-up steps for radio 2057 rev 12
+
+With 817 and 818 the embedded 2.4 GHz radio of the BCM63167 transmits, but
+the link saturates at 54 Mbit/s with about 45 % TX retries even at -25 dBm.
+The remaining differences against the vendor driver are all in the TX chain
+of the 2057 rev 12 radio and all of them change the bias of the embedded PA,
+so they cannot be enabled blindly: on this box the combined vendor block made
+the link worse (36 Mbit/s, 91 % retries) and disabling PAPD killed it
+completely.
+
+This patch therefore does not change the default behaviour at all.  Each
+candidate is a bit of the new module parameter r12_cal (default 0) and can be
+A/B tested on the box with a module reload:
+
+  0x01  IPA2G_IMAIN=0x1e and IPA2G_BIAS_FILTER=0xff on both cores, the values
+        wl writes in wlc_phy_workarounds_nphy() for radiorev 12.  b43 never
+        writes these two registers, so the PA runs with the reset bias
+        (0x0f/0xee).
+
+  0x02  PAD2G_TUNE_PUS and TXMIX2G_TUNE_BOOST_PU as the same function sets
+        them for 20 MHz (0x23/0x01) and 40 MHz (0x03/0x41).  817 writes the
+        chanspec values (0x03/0x41) and nothing ever overrides them, while the
+        vendor overwrites both after the channel setup.
+
+  0x04  Restore the radio registers the TX IQ/LO calibration setup leaves
+        behind.  brcmsmac does that in wlc_phy_txcal_radio_cleanup_nphy();
+        b43 saves the same registers in b43_nphy_tx_cal_radio_setup() and
+        never writes them back, so the modulator keeps the calibration bias
+        (IQCAL_VCM_HG 0x43 against 0x03, IQCAL_IDAC 0x55 against 0x37) until a
+        channel switch re-uploads the radio initvals.
+
+  0x08  Back off the TX power control target by 4 dB.  It separates "the PA
+        is driven into compression" from "something is missing in the
+        calibration"; it also lowers the power draw.
+
+  0x10  The 2 GHz part of wlc_phy_workarounds_nphy_gainctrl_2057_rev6(),
+        which wl calls for every phy rev >= 7 including radiorev 12 and which
+        b43 left as an empty stub.  It reprograms the LNA1 gain codes and the
+        clip/CRS thresholds, i.e. it can only help the ACK reception.
+
+  0x80  Dump the interesting state (idle TSSI, TPC target, final gain index,
+        the trim and calibration radio registers) to dmesg after init and
+        after every channel change.
+
+Every bit is gated on phy rev 8 + radio 0x2057 rev 12 + 2 GHz, i.e. on this
+SoC only.  There are no functional changes with r12_cal=0.
+
+Signed-off-by: MrArtemSid <artem.sid.key@gmail.com>
+
+---
+drivers/net/wireless/broadcom/b43/phy_n.c | 193 +-
+ 1 file changed, 192 insertions(+), 1 deletions(-)
+
+--- a/drivers/net/wireless/broadcom/b43/phy_n.c
++++ b/drivers/net/wireless/broadcom/b43/phy_n.c
+@@ -110,6 +110,123 @@
+ 	       dev->phy.radio_rev == 12;
+ }
+ 
++/*
++ * The 2057 rev 12 radio also needs a few TX bring-up steps that b43 never
++ * implemented: the vendor driver applies them from
++ * wlc_phy_workarounds_nphy() (radiorev switch, case 12) and from
++ * wlc_phy_workarounds_nphy_gainctrl().  They change the bias of the embedded
++ * PA, so every one of them is a bit in the r12_cal mask and the default (0)
++ * keeps the current behaviour.
++ */
++static unsigned int r12_cal;
++module_param(r12_cal, uint, 0444);
++MODULE_PARM_DESC(r12_cal,
++		 "b43: extra N-PHY/radio 2057 rev 12 calibration (bitmask, "
++		 "0 = off): 0x1 IPA2G bias, 0x2 PAD2G/TXMIX2G tune, "
++		 "0x4 TX IQ/LO radio cleanup, 0x8 TX power backoff 4 dB, "
++		 "0x10 RX gain ctl workarounds, 0x80 dump state to dmesg");
++
++#define B43_R12_IPA_BIAS	BIT(0)
++#define B43_R12_IPA_TUNE	BIT(1)
++#define B43_R12_TXIQ_CLEANUP	BIT(2)
++#define B43_R12_TXPWR_BACKOFF	BIT(3)
++#define B43_R12_RX_GAINCTL	BIT(4)
++#define B43_R12_DUMP		BIT(7)
++
++static inline bool b43_nphy_r12_cal(struct b43_wldev *dev, unsigned int bit)
++{
++	return (r12_cal & bit) && b43_nphy_radio_2057_rev12(dev) &&
++	       b43_current_band(dev->wl) == NL80211_BAND_2GHZ;
++}
++
++/*
++ * wl: wlc_phy_workarounds_nphy(), case radiorev 12, 2 GHz.  b43 programs the
++ * chanspec values of wlc_phy_chanspec_radio2057_setup() (PAD2G_TUNE_PUS=0x03,
++ * TXMIX2G_TUNE_BOOST_PU=0x41), but not the ones the workarounds function
++ * installs afterwards, and never touches IPA2G_IMAIN/IPA2G_BIAS_FILTER at all,
++ * so the embedded PA runs with the reset bias (0x0f/0xee) and with the mixer
++ * boost of the 40 MHz chanspec table entry.
++ */
++static void b43_nphy_r12_ipa_trim(struct b43_wldev *dev)
++{
++	u16 imain[2] = { R2057_IPA2G_IMAIN_CORE0, R2057_IPA2G_IMAIN_CORE1 };
++	u16 biasf[2] = { R2057_IPA2G_BIAS_FILTER_CORE0,
++			 R2057_IPA2G_BIAS_FILTER_CORE1 };
++	u16 pad[2] = { R2057_PAD2G_TUNE_PUS_CORE0,
++		       R2057_PAD2G_TUNE_PUS_CORE1 };
++	u16 txmix[2] = { R2057_TXMIX2G_TUNE_BOOST_PU_CORE0,
++			 R2057_TXMIX2G_TUNE_BOOST_PU_CORE1 };
++	u16 pad_val, txmix_val;
++	int core;
++
++	if (!b43_nphy_radio_2057_rev12(dev) ||
++	    b43_current_band(dev->wl) != NL80211_BAND_2GHZ)
++		return;
++
++	if (b43_is_40mhz(dev)) {
++		pad_val = 0x03;
++		txmix_val = 0x41;
++	} else {
++		pad_val = 0x23;
++		txmix_val = 0x01;
++	}
++
++	for (core = 0; core < 2; core++) {
++		if (b43_nphy_r12_cal(dev, B43_R12_IPA_BIAS)) {
++			b43_radio_write(dev, imain[core], 0x1e);
++			b43_radio_write(dev, biasf[core], 0xff);
++		}
++		if (b43_nphy_r12_cal(dev, B43_R12_IPA_TUNE)) {
++			b43_radio_write(dev, pad[core], pad_val);
++			b43_radio_write(dev, txmix[core], txmix_val);
++		}
++	}
++}
++
++/* Print the state that matters when comparing r12_cal masks on a live box. */
++static void b43_nphy_r12_dump(struct b43_wldev *dev)
++{
++	struct b43_phy_n *nphy = dev->phy.n;
++	u16 imain[2] = { R2057_IPA2G_IMAIN_CORE0, R2057_IPA2G_IMAIN_CORE1 };
++	u16 biasf[2] = { R2057_IPA2G_BIAS_FILTER_CORE0,
++			 R2057_IPA2G_BIAS_FILTER_CORE1 };
++	u16 pad[2] = { R2057_PAD2G_TUNE_PUS_CORE0,
++		       R2057_PAD2G_TUNE_PUS_CORE1 };
++	u16 txmix[2] = { R2057_TXMIX2G_TUNE_BOOST_PU_CORE0,
++			 R2057_TXMIX2G_TUNE_BOOST_PU_CORE1 };
++	u16 gain[2];
++	u16 r;
++	int core;
++
++	if (!b43_nphy_radio_2057_rev12(dev) || !(r12_cal & B43_R12_DUMP))
++		return;
++
++	b43_ntab_read_bulk(dev, B43_NTAB16(7, 0x110), 2, gain);
++	b43info(dev->wl,
++		"r12_cal=0x%x: ch %d txgain 0x%04x/0x%04x tpwr 0x%04x "
++		"idle_tssi %u/%u\n",
++		r12_cal, dev->phy.channel, gain[0], gain[1],
++		b43_phy_read(dev, B43_NPHY_TXPCTL_TPWR),
++		nphy->pwr_ctl_info[0].idle_tssi_2g,
++		nphy->pwr_ctl_info[1].idle_tssi_2g);
++
++	for (core = 0; core < 2; core++) {
++		r = core ? 0x20 : 0;
++		b43info(dev->wl,
++			"r12_cal: core%d pad2g=0x%02x txmix2g=0x%02x imain=0x%02x "
++			"biasf=0x%02x iqcal_vcm=0x%02x iqcal_idac=0x%02x "
++			"tssia=0x%02x tssig=0x%02x\n", core,
++			b43_radio_read(dev, pad[core]),
++			b43_radio_read(dev, txmix[core]),
++			b43_radio_read(dev, imain[core]),
++			b43_radio_read(dev, biasf[core]),
++			b43_radio_read(dev, r + R2057_TX0_IQCAL_VCM_HG),
++			b43_radio_read(dev, r + R2057_TX0_IQCAL_IDAC),
++			b43_radio_read(dev, r + R2057_TX0_TSSIA),
++			b43_radio_read(dev, r + R2057_TX0_TSSIG));
++	}
++}
++
+ /* https://bcm-v4.sipsolutions.net/802.11/PHY/N/RxCoreGetState */
+ static u8 b43_nphy_get_rx_core_state(struct b43_wldev *dev)
+ {
+@@ -2500,7 +2617,32 @@
+ 
+ static void b43_nphy_gain_ctl_workarounds_rev7(struct b43_wldev *dev)
+ {
+-	/* TODO - should depend on phy->rev */
++	/*
++	 * b43 left this empty ("TODO - should depend on phy->rev").  wl calls
++	 * wlc_phy_workarounds_nphy_gainctrl_2057_rev6() for every phy rev >= 7,
++	 * radiorev 12 included; only its 2 GHz branch is ported here.
++	 */
++	static const s8 lna1_gain_db_2g[] = { 9, 14, 19, 24 };
++
++	if (!b43_nphy_r12_cal(dev, B43_R12_RX_GAINCTL))
++		return;
++
++	b43_phy_set(dev, 0x01C, 0x2000);
++	b43_phy_set(dev, 0x032, 0x2000);
++
++	b43_ntab_write_bulk(dev, B43_NTAB8(0, 8), 4, lna1_gain_db_2g);
++	b43_ntab_write_bulk(dev, B43_NTAB8(1, 8), 4, lna1_gain_db_2g);
++
++	b43_phy_maskset(dev, 0x283, 0xFF00, 0x40);
++	if (b43_is_40mhz(dev)) {
++		b43_phy_maskset(dev, 0x280, 0xFF00, 0x3E);
++		b43_phy_maskset(dev, 0x283, 0xFF00, 0x3E);
++	}
++	b43_phy_maskset(dev, 0x289, 0xFF00, 0x46);
++	if (!b43_is_40mhz(dev)) {
++		b43_phy_maskset(dev, 0x300, 0xFFC0, 13);
++		b43_phy_maskset(dev, 0x301, 0xFFC0, 13);
++	}
+ }
+ 
+ static void b43_nphy_gain_ctl_workarounds_rev3(struct b43_wldev *dev)
+@@ -4152,6 +4294,12 @@
+ 		target[1] = ppr_max;
+ 	}
+ 
++	if (b43_nphy_r12_cal(dev, B43_R12_TXPWR_BACKOFF)) {
++		/* One LSB of the target is 0.25 dB. */
++		target[0] = max_t(s8, (s8)(target[0] - 16), 0);
++		target[1] = max_t(s8, (s8)(target[1] - 16), 0);
++	}
++
+ 	if (dev->phy.rev >= 3) {
+ 		if (sprom->fem.ghz2.tssipos)
+ 			b43_phy_set(dev, B43_NPHY_TXPCTL_ITSSI, 0x4000);
+@@ -5115,6 +5263,39 @@
+ 	}
+ }
+ 
++/*
++ * brcmsmac undoes the radio setup of the TX IQ/LO calibration in
++ * wlc_phy_txcal_radio_cleanup_nphy(); b43 saves the same registers in
++ * b43_nphy_tx_cal_radio_setup() and never writes them back.  On radio 2057 the
++ * leaked values are IQCAL_VCM_HG 0x43 (against 0x03) and IQCAL_IDAC 0x55
++ * (against 0x37), i.e. the modulator keeps the calibration bias.
++ */
++static void b43_nphy_tx_cal_radio_cleanup(struct b43_wldev *dev)
++{
++	struct b43_phy *phy = &dev->phy;
++	u16 *save = dev->phy.n->tx_rx_cal_radio_saveregs;
++	int core, off;
++	u16 r;
++
++	if (phy->rev < 7)
++		return;
++
++	for (core = 0; core < 2; core++) {
++		r = core ? 0x20 : 0;
++		off = core * 11;
++
++		b43_radio_write(dev, r + R2057_TX0_TX_SSI_MASTER, save[off + 0]);
++		b43_radio_write(dev, r + R2057_TX0_IQCAL_VCM_HG, save[off + 1]);
++		b43_radio_write(dev, r + R2057_TX0_IQCAL_IDAC, save[off + 2]);
++		b43_radio_write(dev, r + R2057_TX0_TSSI_VCM, save[off + 3]);
++		b43_radio_write(dev, r + R2057_TX0_TX_SSI_MUX, save[off + 5]);
++		if (phy->radio_rev != 5)
++			b43_radio_write(dev, r + R2057_TX0_TSSIA, save[off + 6]);
++		b43_radio_write(dev, r + R2057_TX0_TSSIG, save[off + 7]);
++		b43_radio_write(dev, r + R2057_TX0_TSSI_MISC1, save[off + 8]);
++	}
++}
++
+ /* https://bcm-v4.sipsolutions.net/802.11/PHY/N/TxCalPhySetup */
+ static void b43_nphy_tx_cal_phy_setup(struct b43_wldev *dev)
+ {
+@@ -5595,6 +5776,8 @@
+ 	}
+ 
+ 	b43_nphy_tx_cal_phy_cleanup(dev);
++	if (b43_nphy_r12_cal(dev, B43_R12_TXIQ_CLEANUP))
++		b43_nphy_tx_cal_radio_cleanup(dev);
+ 	b43_ntab_write_bulk(dev, B43_NTAB16(7, 0x110), 2, save);
+ 
+ 	if (dev->phy.rev < 2 && (!mphase || nphy->mphase_cal_phase_id == last))
+@@ -6239,6 +6422,10 @@
+ 	if (phy->rev >= 3)
+ 		b43_nphy_spur_workaround(dev);
+ 
++	/* After the TX IQ/LO calibration, as wl does in its workarounds. */
++	b43_nphy_r12_ipa_trim(dev);
++	b43_nphy_r12_dump(dev);
++
+ 	return 0;
+ }
+ 
+@@ -6381,6 +6568,10 @@
+ 
+ 	if (phy->rev >= 3)
+ 		b43_nphy_spur_workaround(dev);
++
++	/* b43_radio_2057_setup() just re-uploaded the initvals: re-apply. */
++	b43_nphy_r12_ipa_trim(dev);
++	b43_nphy_r12_dump(dev);
+ }
+ 
+ /* https://bcm-v4.sipsolutions.net/802.11/PHY/N/SetChanspec */
