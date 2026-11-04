@@ -1,0 +1,22 @@
+#!/bin/sh
+#
+# The BCM4352 of the Archer VR400 v1 sits on a PCIe link that nothing puts
+# into L1, since CONFIG_PCIEASPM is not set on bmips. Ask b43 to do it.
+#
+
+. /lib/functions.sh
+
+case "$(board_name)" in
+tplink,archer-vr400-v1)
+	grep -q '^options b43 .*aspm_l1=' /etc/modules.conf 2>/dev/null && exit 0
+	echo 'options b43 aspm_l1=1' >> /etc/modules.conf
+
+	# b43 was already loaded by kmodloader, before this script ran; the
+	# wireless interfaces are not up yet, so reload it with the option.
+	if [ -e /sys/module/b43 ]; then
+		rmmod b43 && modprobe b43
+	fi
+	;;
+esac
+
+exit 0
