@@ -129,6 +129,39 @@ endef
 
 $(eval $(call BuildPackage,broadcom-4360-sprom))
 
+# TP-Link Archer VR400 v1 BCM4360 Fallback SPROM. The board's 5 GHz card has
+# an empty SROM, so b43 reads this image instead; it is board specific because
+# it carries the PA calibration of the VR400's front end.
+define Package/broadcom-4360-vr400-sprom
+  $(Package/broadcom-sprom-default)
+  TITLE:=TP-Link Archer VR400 v1 BCM4360 Fallback SPROM
+endef
+
+define Package/broadcom-4360-vr400-sprom/install
+	$(INSTALL_DIR) $(1)/lib/firmware/brcm
+	$(INSTALL_DATA) \
+		./files/bcm4360-vr400-sprom.bin \
+		$(1)/lib/firmware/brcm/
+endef
+
+$(eval $(call BuildPackage,broadcom-4360-vr400-sprom))
+
+# BCM63268 Fallback SPROM. Covers the on-chip 2.4 GHz D11 core rev 22, whose
+# SROM the bootloader does not hand over to the kernel.
+define Package/broadcom-63268-sprom
+  $(Package/broadcom-sprom-default)
+  TITLE:=BCM63268 Fallback SPROM
+endef
+
+define Package/broadcom-63268-sprom/install
+	$(INSTALL_DIR) $(1)/lib/firmware/brcm
+	$(INSTALL_DATA) \
+		./files/bcm63268-sprom.bin \
+		$(1)/lib/firmware/brcm/
+endef
+
+$(eval $(call BuildPackage,broadcom-63268-sprom))
+
 # BCM6362 Fallback SPROM
 define Package/broadcom-6362-sprom
   $(Package/broadcom-sprom-default)
