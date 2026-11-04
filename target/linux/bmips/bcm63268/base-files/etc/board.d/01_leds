@@ -27,6 +27,15 @@ sagem,fast-3864-op)
 	ucidef_set_led_netdev "wan_link" "WAN_LINK" "amber:wan" "wan" "link"
 	ucidef_set_led_netdev "wan_act" "WAN_ACT" "green:wan" "wan" "rx tx"
 	;;
+tplink,archer-vr400-v1)
+	ucidef_set_led_netdev "lan1" "LAN1" "green:lan1" "lan1"
+	ucidef_set_led_netdev "lan2" "LAN2" "green:lan2" "lan2"
+	ucidef_set_led_netdev "lan3" "LAN3" "green:lan3" "lan3"
+	# the fourth port is the LAN4/WAN port, exposed as "wan" by the switch
+	ucidef_set_led_netdev "lan4" "LAN4" "green:lan4" "wan"
+	ucidef_set_led_usbport "usb" "USB" "green:usb" "usb1-port1"
+	ucidef_set_led_netdev "wan" "WAN" "green:wan" "wan"
+	;;
 esac
 
 board_config_flush

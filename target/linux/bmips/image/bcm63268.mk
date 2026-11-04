@@ -141,6 +141,29 @@ define Device/sercomm_shg2500
 endef
 TARGET_DEVICES += sercomm_shg2500
 
+define Device/tplink_archer-vr400-v1
+  $(Device/bcm63xx-tplink)
+  DEVICE_MODEL := Archer VR400
+  DEVICE_VARIANT := v1
+  CHIP_ID := 63268
+  SOC := bcm63167
+  TPLINK_HWID := 0x491dfa01
+  TPLINK_HWREV := 0x70
+  TPLINK_HWREVADD := 0x0
+  TPLINK_FLASHLAYOUT := 16Mqca
+  DEVICE_PACKAGES := $(USB2_PACKAGES) \
+    b43-firmware-bcm63268 \
+    kmod-b43 \
+    kmod-bcma \
+    kmod-bcm6362-wlan-shim \
+    kmod-leds-bcm6328 \
+    kmod-leds-gpio \
+    broadcom-4360-vr400-sprom \
+    broadcom-63268-sprom \
+    wpad-basic-mbedtls
+endef
+TARGET_DEVICES += tplink_archer-vr400-v1
+
 define Device/smartrg_sr505n
   $(Device/bcm63xx-cfe)
   DEVICE_VENDOR := SmartRG

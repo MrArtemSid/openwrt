@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#include "bcm63268.dtsi"
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+	model = "TP-Link Archer VR400 v1";
+	compatible = "tplink,archer-vr400-v1", "brcm,bcm63167", "brcm,bcm63268";
+
+	aliases {
+		led-boot = &led_power_green;
+		led-failsafe = &led_power_green;
+		led-running = &led_power_green;
+		led-upgrade = &led_power_green;
+	};
+
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		reset {
+			label = "reset";
+			gpios = <&gpio 32 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+
+		wps {
+			label = "wps";
+			gpios = <&gpio 33 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+			debounce-interval = <60>;
+		};
+
+		wifi {
+			label = "wifi";
+			gpios = <&gpio 35 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RFKILL>;
+			debounce-interval = <60>;
+		};
+	};
+
+	gpio-leds {
+		compatible = "gpio-leds";
+
+		/* GPIO36 is outside of the LED controller pin range (0..23) */
+		wifi2g {
+			label = "green:wifi2g";
+			gpios = <&gpio 36 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	/*
+	 * 5 GHz radio: an off-chip BCM4360 behind the SoC PCIe controller.
+	 * The SROM is not in the chip's OTP, the vendor firmware loads it
+	 * from /etc/wlan/bcm4352_map.bin (rev 11, 468 bytes); the same blob
+	 * ships as brcm/bcm4360-vr400-sprom.bin. b43 reads the dev_id word
+	 * itself and sees a 5 GHz-only 2x2 BCM4352, which is what the board
+	 * has.
+	 */
+	bcm4360-sprom {
+		compatible = "brcm,bcma-sprom";
+
+		pci-bus = <1>;
+		pci-dev = <0>;
+
+		nvmem-cells = <&macaddr_cferom_6a0 1>;
+		nvmem-cell-names = "mac-address";
+
+		brcm,sprom = "brcm/bcm4360-vr400-sprom.bin";
+	};
+
+	/*
+	 * 2.4 GHz radio: the WLAN block integrated in the BCM63167. Its
+	 * fallback SPROM is the rev 8 image taken from the board's OEM WLAN
+	 * package (PA calibration included) and shipped by
+	 * broadcom-63268-sprom; the blob is bound to the bcma bus that the
+	 * wlan SHIM driver instantiates, hence the phandle match.
+	 */
+	wlan-sprom {
+		compatible = "brcm,bcma-sprom";
+
+		bcma-bus = <&wlan>;
+
+		nvmem-cells = <&macaddr_cferom_6a0 0>;
+		nvmem-cell-names = "mac-address";
+
+		brcm,sprom = "brcm/bcm63268-sprom.bin";
+	};
+};
+
+&ehci {
+	status = "okay";
+};
+
+&ethernet {
+	status = "okay";
+
+	nvmem-cells = <&macaddr_cferom_6a0 0>;
+	nvmem-cell-names = "mac-address";
+};
+
+&hsspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		spi-max-frequency = <20000000>;
+		spi-tx-bus-width = <2>;
+		spi-rx-bus-width = <2>;
+		reg = <0>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "cfe";
+				reg = <0x000000 0x020000>;
+				read-only;
+
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					macaddr_cferom_6a0: macaddr@6a0 {
+						compatible = "mac-base";
+						reg = <0x6a0 0x6>;
+						#nvmem-cell-cells = <1>;
+					};
+				};
+			};
+
+			/*
+			 * TP-Link image (0x200 byte header + BCM payload) plus the
+			 * 16 MiB flash layout of the stock firmware:
+			 *   cfe    0x000000 - 0x020000   (NVRAM_DATA @0x580, MAC @0x6a0)
+			 *   linux  0x020000 - 0xfc0000
+			 *   nvram  0xfc0000 - 0x1000000  (PSI 48 KiB @0xff4000,
+			 *                                 scratch 8 KiB @0xff2000)
+			 */
+			partition@20000 {
+				label = "firmware";
+				compatible = "tplink,firmware";
+				reg = <0x020000 0xfa0000>;
+			};
+
+			partition@fc0000 {
+				label = "nvram";
+				reg = <0xfc0000 0x040000>;
+			};
+		};
+	};
+};
+
+&leds {
+	status = "okay";
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_leds>;
+
+	led@1 {
+		reg = <1>;
+		active-low;
+		label = "green:usb";
+	};
+
+	led@8 {
+		reg = <8>;
+		active-low;
+		label = "green:wan";
+	};
+
+	/*
+	 * The four Ethernet port LEDs are the EPHY0..EPHY3 activity LEDs of
+	 * the boardparms (GPIO 9, 10, 11 and 12). The LED controller can only
+	 * mux EPHY link/activity signals to pins 0..7, so these pins are
+	 * plain outputs and are driven from userspace by the netdev triggers.
+	 * The port order follows the switch: EPHY0 is LAN3, EPHY1 is LAN2,
+	 * EPHY2 is LAN1 and EPHY3 is the LAN4/WAN port.
+	 */
+	led@9 {
+		/* EPHY0 */
+		reg = <9>;
+		active-low;
+		label = "green:lan3";
+	};
+
+	led@10 {
+		/* EPHY1 */
+		reg = <10>;
+		active-low;
+		label = "green:lan2";
+	};
+
+	led@11 {
+		/* EPHY2 */
+		reg = <11>;
+		active-low;
+		label = "green:lan1";
+	};
+
+	led@12 {
+		/* EPHY3 */
+		reg = <12>;
+		active-low;
+		label = "green:lan4";
+	};
+
+	led@14 {
+		reg = <14>;
+		active-low;
+		label = "green:wifi5g";
+	};
+
+	led_power_green: led@18 {
+		reg = <18>;
+		active-low;
+		function = LED_FUNCTION_POWER;
+		color = <LED_COLOR_ID_GREEN>;
+		default-state = "on";
+	};
+
+	led@20 {
+		reg = <20>;
+		active-low;
+		label = "green:dsl";
+	};
+
+	led@22 {
+		reg = <22>;
+		active-low;
+		label = "green:wps";
+	};
+};
+
+&ohci {
+	status = "okay";
+};
+
+&pcie {
+	status = "okay";
+};
+
+&wlan {
+	status = "okay";
+};
+
+&pinctrl {
+	pinctrl_leds: leds {
+		function = "led";
+		pins = "gpio1", "gpio8",
+		       "gpio9", "gpio10",
+		       "gpio11", "gpio12",
+		       "gpio14", "gpio18",
+		       "gpio20", "gpio22";
+	};
+};
+
+&switch0 {
+	ports {
+		port@0 {
+			reg = <0>;
+			label = "lan3";
+
+			phy-handle = <&phy1>;
+			phy-mode = "mii";
+		};
+
+		port@1 {
+			reg = <1>;
+			label = "lan2";
+
+			phy-handle = <&phy2>;
+			phy-mode = "mii";
+		};
+
+		port@2 {
+			reg = <2>;
+			label = "lan1";
+
+			phy-handle = <&phy3>;
+			phy-mode = "mii";
+		};
+
+		port@3 {
+			reg = <3>;
+			label = "wan";
+
+			phy-handle = <&phy4>;
+			phy-mode = "gmii";
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&usbh {
+	status = "okay";
+};
