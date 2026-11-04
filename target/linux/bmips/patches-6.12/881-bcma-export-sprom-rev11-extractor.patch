@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MrArtemSid <artem.sid.key@gmail.com>
+Date: Tue, 3 Nov 2026 22:10:00 +0400
+Subject: [PATCH] bcma: export the SPROM revision 11 extractor
+
+The OpenWrt fallback-SPROM driver (drivers/bcma/fallback-sprom.c) carries
+its own copy of the rev-8 extractor and always ran that one, so a board
+whose SROM is read from /lib/firmware had the rev-11 words parsed at rev-8
+offsets: femctrl, the per-chain power info, the rxgains and the TSSI floors
+all came out zero, and b43 refuses an AC-PHY without them.
+
+Let the fallback driver call the rev-11 extractor that came with the
+BCM4352/BCM4360 support rather than growing a second copy of it. The
+extractor reached the SPROM only through bus->sprom, and so did the SPEX
+macros it shares with the rev-8 one: point both at the struct ssb_sprom the
+caller passes, have bcma_sprom_extract_r8() keep its bus and alias the
+SPROM, and the two callers share one set of macros.
+
+Signed-off-by: MrArtemSid <artem.sid.key@gmail.com>
+---
+
+--- a/drivers/bcma/Kconfig
++++ b/drivers/bcma/Kconfig
+@@ -18,6 +18,11 @@
+ 	bool
+ 	default y
+ 
++# Set by the targets that carry the SPROM revision 11 extractor (880).
++config BCMA_SPROM_REV11
++	bool
++	default y
++
+ config BCMA_FALLBACK_SPROM
+ 	bool
+ 	default y
+--- a/drivers/bcma/sprom.c
++++ b/drivers/bcma/sprom.c
+@@ -189,10 +189,10 @@
+ #define SPOFF(offset)	((offset) / sizeof(u16))
+ 
+ #define SPEX(_field, _offset, _mask, _shift)	\
+-	bus->sprom._field = ((sprom[SPOFF(_offset)] & (_mask)) >> (_shift))
++	out->_field = ((sprom[SPOFF(_offset)] & (_mask)) >> (_shift))
+ 
+ #define SPEX32(_field, _offset, _mask, _shift)	\
+-	bus->sprom._field = ((((u32)sprom[SPOFF((_offset)+2)] << 16 | \
++	out->_field = ((((u32)sprom[SPOFF((_offset)+2)] << 16 | \
+ 				sprom[SPOFF(_offset)]) & (_mask)) >> (_shift))
+ 
+ #define SPEX_ARRAY8(_field, _offset, _mask, _shift)	\
+@@ -226,6 +226,7 @@
+ 
+ static void bcma_sprom_extract_r8(struct bcma_bus *bus, const u16 *sprom)
+ {
++	struct ssb_sprom *out = &bus->sprom;
+ 	u16 v, o;
+ 	int i;
+ 	static const u16 pwr_info_offset[] = {
+@@ -488,7 +489,7 @@
+ 	out->elnagain[chain]  =  packed       & 0x07;
+ }
+ 
+-static void bcma_sprom_extract_r11(struct bcma_bus *bus, const u16 *sprom)
++void bcma_sprom_extract_r11(struct ssb_sprom *out, const u16 *sprom)
+ {
+ 	static const u16 pwr_info_offset[] = {
+ 		SSB_SPROM11_PWR_INFO_CORE0,
+@@ -499,12 +500,12 @@
+ 	int i, j;
+ 
+ 	BUILD_BUG_ON(ARRAY_SIZE(pwr_info_offset) >
+-		     ARRAY_SIZE(bus->sprom.core_pwr_info_r11));
++		     ARRAY_SIZE(out->core_pwr_info_r11));
+ 
+ 	/* Header: rev-11 offsets, rev-8 masks/shifts. */
+ 	for (i = 0; i < 3; i++) {
+ 		v = sprom[SPOFF(SSB_SPROM11_IL0MAC) + i];
+-		*(((__be16 *)bus->sprom.il0mac) + i) = cpu_to_be16(v);
++		*(((__be16 *)out->il0mac) + i) = cpu_to_be16(v);
+ 	}
+ 
+ 	SPEX(board_rev, SSB_SPROM8_BOARDREV, ~0, 0);
+@@ -569,7 +570,7 @@
+ 
+ 	/* Per-chain power info. */
+ 	for (i = 0; i < ARRAY_SIZE(pwr_info_offset); i++) {
+-		struct ssb_sprom_core_pwr_info_r11 *p = &bus->sprom.core_pwr_info_r11[i];
++		struct ssb_sprom_core_pwr_info_r11 *p = &out->core_pwr_info_r11[i];
+ 		u16 base = pwr_info_offset[i];
+ 
+ 		p->maxp2ga = sprom[SPOFF(base + SSB_SPROM11_PWR_MAXP2GA)] & 0xff;
+@@ -588,11 +589,11 @@
+ 			p->pa5ga[j] = sprom[SPOFF(base + SSB_SPROM11_PWR_PA5GA) + j];
+ 
+ 		v = sprom[SPOFF(base + SSB_SPROM11_PWR_RXGAINS0)];
+-		bcma_sprom_unpack_rxgains(&bus->sprom.rxgains_5gm, i,  v       & 0xff);
+-		bcma_sprom_unpack_rxgains(&bus->sprom.rxgains_5gh, i, (v >> 8) & 0xff);
++		bcma_sprom_unpack_rxgains(&out->rxgains_5gm, i,  v       & 0xff);
++		bcma_sprom_unpack_rxgains(&out->rxgains_5gh, i, (v >> 8) & 0xff);
+ 		v = sprom[SPOFF(base + SSB_SPROM11_PWR_RXGAINS1)];
+-		bcma_sprom_unpack_rxgains(&bus->sprom.rxgains_2g,  i,  v       & 0xff);
+-		bcma_sprom_unpack_rxgains(&bus->sprom.rxgains_5gl, i, (v >> 8) & 0xff);
++		bcma_sprom_unpack_rxgains(&out->rxgains_2g,  i,  v       & 0xff);
++		bcma_sprom_unpack_rxgains(&out->rxgains_5gl, i, (v >> 8) & 0xff);
+ 	}
+ 
+ 	SPEX(rpcal2g,    SSB_SPROM11_RPCAL_2G,  ~0, 0);
+@@ -612,9 +613,9 @@
+ 	     SSB_SPROM11_PDOFFSET2G40M_VALID_SHIFT);
+ 
+ 	for (i = 0; i < 3; i++) {
+-		bus->sprom.pdoffset40ma[i] =
++		out->pdoffset40ma[i] =
+ 			sprom[SPOFF(SSB_SPROM11_PDOFFSET40MA) + i];
+-		bus->sprom.pdoffset80ma[i] =
++		out->pdoffset80ma[i] =
+ 			sprom[SPOFF(SSB_SPROM11_PDOFFSET80MA) + i];
+ 	}
+ 
+@@ -679,9 +680,9 @@
+ 	     SSB_SPROM8_TEMPDELTA_HYSTERESIS,
+ 	     SSB_SPROM8_TEMPDELTA_HYSTERESIS_SHIFT);
+ 
+-	bus->sprom.antenna_gain_qdb[0] =
++	out->antenna_gain_qdb[0] =
+ 		ssb_sprom_antgain_qdb(sprom[SPOFF(SSB_SPROM11_AGBG10)] & 0xff);
+-	bus->sprom.antenna_gain_qdb[1] =
++	out->antenna_gain_qdb[1] =
+ 		ssb_sprom_antgain_qdb(sprom[SPOFF(SSB_SPROM11_AGBG2A0)] >> 8);
+ }
+ 
+@@ -852,7 +853,7 @@
+ 		err = bcma_fill_sprom_with_fallback(bus, &bus->sprom);
+ 	} else {
+ 		if (bus->sprom.revision == 11)
+-			bcma_sprom_extract_r11(bus, sprom);
++			bcma_sprom_extract_r11(&bus->sprom, sprom);
+ 		else
+ 			bcma_sprom_extract_r8(bus, sprom);
+ 		kfree(sprom);
+--- a/include/linux/bcma/bcma.h
++++ b/include/linux/bcma/bcma.h
+@@ -327,6 +327,13 @@
+ 
+ /* Set a fallback SPROM.
+  * See kdoc at the function definition for complete documentation. */
++/*
++ * SPROM revision 11 (BCM4352/BCM4360 family) extraction. Shared with the
++ * OpenWrt fallback-SPROM driver, which feeds bcma an image read from
++ * /lib/firmware when the chip's own SPROM is empty.
++ */
++extern void bcma_sprom_extract_r11(struct ssb_sprom *out, const u16 *sprom);
++
+ extern int bcma_arch_register_fallback_sprom(
+ 		int (*sprom_callback)(struct bcma_bus *bus,
+ 		struct ssb_sprom *out));

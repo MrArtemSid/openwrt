@@ -18,6 +18,7 @@
 #include <linux/of_platform.h>
 #include "fallback-sprom.h"
 
+/* 234 words: SPROM rev 8-10 use 220 of them, rev 11 fills all 234. */
 #define BCMA_FBS_MAX_SIZE 468
 
 /* SPROM Extraction */
@@ -46,8 +47,21 @@ struct bcma_fbs {
 	struct device *dev;
 	struct list_head list;
 	struct ssb_sprom sprom;
+
+	/* Match by PCI topology (host_pci buses, e.g. an external
+	 * BCM4360 behind pcie-bcm6328) - set when DT provides the
+	 * legacy "pci-bus"/"pci-dev" pair. */
 	u32 pci_bus;
 	u32 pci_dev;
+	bool match_pci;
+
+	/* Match by DT phandle (host_soc buses, e.g. the integrated
+	 * BCM6362/BCM63268 WLAN behind the wlan SHIM) - set when DT
+	 * provides "bcma-bus = <&phandle>". The phandle target is the
+	 * parent device that instantiated the bcma child (in the
+	 * SHIM-attached path, the SHIM bridge node itself). */
+	struct device_node *bcma_bus_np;
+
 	bool devid_override;
 };
 
@@ -57,18 +71,51 @@ static struct list_head bcma_fbs_list = LIST_HEAD_INIT(bcma_fbs_list);
 int bcma_get_fallback_sprom(struct bcma_bus *bus, struct ssb_sprom *out)
 {
 	struct bcma_fbs *pos;
-	u32 pci_bus, pci_dev;
+	struct device_node *parent_np = NULL;
+	u32 pci_bus = 0, pci_dev = 0;
+	bool soc;
 
-	if (bus->hosttype != BCMA_HOSTTYPE_PCI)
+	switch (bus->hosttype) {
+	case BCMA_HOSTTYPE_PCI:
+		if (!bus->host_pci || !bus->host_pci->bus)
+			return -ENOENT;
+		pci_bus = bus->host_pci->bus->number;
+		pci_dev = PCI_SLOT(bus->host_pci->devfn);
+		soc = false;
+		break;
+	case BCMA_HOSTTYPE_SOC:
+		/* The phandle target is the parent device that instantiated
+		 * the bcma child. For the SHIM-attached path the bcma
+		 * platform_device is built programmatically by the parent
+		 * bridge driver and has no of_node of its own; its struct
+		 * device parent is the bridge driver's pdev, which carries
+		 * the bridge of_node. Use the device hierarchy rather than
+		 * DT navigation so both creation paths work.
+		 */
+		if (!bus->dev || !bus->dev->parent ||
+		    !bus->dev->parent->of_node)
+			return -ENOENT;
+		parent_np = bus->dev->parent->of_node;
+		soc = true;
+		break;
+	default:
 		return -ENOENT;
-
-	pci_bus = bus->host_pci->bus->number;
-	pci_dev = PCI_SLOT(bus->host_pci->devfn);
+	}
 
 	list_for_each_entry(pos, &bcma_fbs_list, list) {
-		if (pos->pci_bus != pci_bus ||
+		if (soc) {
+			if (!pos->bcma_bus_np || pos->bcma_bus_np != parent_np)
+				continue;
+			memcpy(out, &pos->sprom, sizeof(struct ssb_sprom));
+			dev_info(pos->dev, "requested by SoC bcma [%pOFn]\n",
+				 parent_np);
+			return 0;
+		}
+
+		if (!pos->match_pci ||
+		    pos->pci_bus != pci_bus ||
 		    pos->pci_dev != pci_dev)
-		    	continue;
+			continue;
 
 		if (pos->devid_override)
 			bus->host_pci->device = pos->sprom.dev_id;
@@ -80,7 +127,11 @@ int bcma_get_fallback_sprom(struct bcma_bus *bus, struct ssb_sprom *out)
 		return 0;
 	}
 
-	pr_err("unable to fill SPROM for [%x:%x]\n", pci_bus, pci_dev);
+	if (soc)
+		pr_err("unable to fill SPROM for SoC bcma [%pOFn]\n",
+		       parent_np);
+	else
+		pr_err("unable to fill SPROM for [%x:%x]\n", pci_bus, pci_dev);
 
 	return -EINVAL;
 }
@@ -357,19 +408,34 @@ static void sprom_extract_r8(struct ssb_sprom *out, const u16 *in)
 static int sprom_extract(struct bcma_fbs *priv, const u16 *in, u16 size)
 {
 	struct ssb_sprom *out = &priv->sprom;
+	u8 revision;
 
 	memset(out, 0, sizeof(*out));
 
-	out->revision = in[size - 1] & 0x00FF;
-	if (out->revision < 8 || out->revision > 11) {
+	revision = in[size - 1] & 0x00FF;
+	if (revision < 8 || revision > 11) {
 		dev_warn(priv->dev,
 			 "Unsupported SPROM revision %d detected."
 			 " Will extract v8\n",
-			 out->revision);
-		out->revision = 8;
+			 revision);
+		revision = 8;
 	}
 
-	sprom_extract_r8(out, in);
+	out->revision = revision;
+
+	/*
+	 * Rev 11 (BCM4352/BCM4360) moved every field after the header and
+	 * added the FEM/PA block, the per-chain power info and the TSSI
+	 * floors: reading it with the rev-8 extractor gives b43 a radio with
+	 * femctrl and rxgains of zero. The extractor is bcma's, where the
+	 * target kernel patch provides it.
+	 */
+#if IS_ENABLED(CONFIG_BCMA_SPROM_REV11)
+	if (revision == 11)
+		bcma_sprom_extract_r11(out, in);
+	else
+#endif
+		sprom_extract_r8(out, in);
 
 	return 0;
 }
@@ -489,8 +555,24 @@ static int bcma_fbs_probe(struct platform_device *pdev)
 
 	bcma_fbs_set(priv, node);
 
-	of_property_read_u32(node, "pci-bus", &priv->pci_bus);
-	of_property_read_u32(node, "pci-dev", &priv->pci_dev);
+	/* Source 1 (legacy): off-chip PCIe radios (e.g. the BCM4360 on
+	 * the VR400). DT supplies pci-bus + pci-dev. */
+	if (!of_property_read_u32(node, "pci-bus", &priv->pci_bus)) {
+		of_property_read_u32(node, "pci-dev", &priv->pci_dev);
+		priv->match_pci = true;
+	}
+
+	/* Source 2 (new): on-chip radios on a bcma SoC backplane (e.g.
+	 * the BCM6362/BCM63268 integrated 2.4 GHz). DT supplies a
+	 * phandle to the shim node - match happens in
+	 * bcma_get_fallback_sprom() by comparing of_node pointers, not
+	 * by bus number. */
+	priv->bcma_bus_np = of_parse_phandle(node, "bcma-bus", 0);
+
+	if (!priv->match_pci && !priv->bcma_bus_np) {
+		dev_err(dev, "neither pci-bus nor bcma-bus specified\n");
+		return -EINVAL;
+	}
 
 	ret = of_get_mac_address(node, mac);
 	if (ret == -EPROBE_DEFER)
@@ -512,8 +594,12 @@ static int bcma_fbs_probe(struct platform_device *pdev)
 	list_add(&priv->list, &bcma_fbs_list);
 	spin_unlock_irqrestore(&bcma_fbs_lock, flags);
 
-	dev_info(dev, "registered SPROM for [%x:%x]\n",
-		 priv->pci_bus, priv->pci_dev);
+	if (priv->match_pci)
+		dev_info(dev, "registered SPROM for [%x:%x]\n",
+			 priv->pci_bus, priv->pci_dev);
+	else
+		dev_info(dev, "registered SPROM for SoC bcma [%pOFn]\n",
+			 priv->bcma_bus_np);
 
 	return 0;
 }
