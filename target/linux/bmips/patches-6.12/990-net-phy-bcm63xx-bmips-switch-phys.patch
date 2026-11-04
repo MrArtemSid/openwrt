@@ -1,0 +1,189 @@
+From: MrArtemSid <artem.sid.key@gmail.com>
+Date: Wed, 4 Nov 2026 15:00:00 +0400
+Subject: [PATCH] net: phy: bcm63xx: support the BCM63268 internal switch PHYs
+
+On bmips the BCM63XX_PHY driver cannot be selected at all, because its
+Kconfig dependency only covers the legacy arch/mips BCM63XX platform,
+while bmips builds BMIPS_GENERIC. As a result every PHY of the integrated
+ROBOSW switch (the 10/100 EPHYs as well as the Gigabit GPHY) falls back to
+the generic PHY driver: /sys/class/net/lan*/phydev has no driver, no
+Broadcom specific quirk is applied and, most importantly, the hardware
+auto power-down of the PHYs is never enabled, so idle ports keep their
+PHY fully powered.
+
+Fix the dependency and teach the driver about these PHYs. They cannot be
+matched by their ID: the EPHYs only exist behind the ROBOSW MDIO mux, and
+the GPHYs report the same OUI/model as external Broadcom PHYs. Match them
+by their position in the device tree instead (a child of the internal
+channel of the "brcm,bcm6368-mdio-mux" controller) and enable the
+auto power-down (APD) that the vendor SDK programs on all of these SoCs,
+so that a PHY without a link enters its low power state and wakes up on
+energy detect. The 10/100 EPHYs hide the APD bit in a test mode register
+window, the Gigabit GPHYs use the standard BCM54xx shadow register 0x0a
+and get their DLL powered down as well, exactly like the stock firmware
+does (ethsw_setup_hw_apd() in the vendor enet driver).
+
+genphy_suspend()/genphy_resume() are kept so that an administratively
+down interface still powers the PHY down through BMCR_PDOWN.
+
+Signed-off-by: MrArtemSid <artem.sid.key@gmail.com>
+---
+
+--- a/drivers/net/phy/Kconfig
++++ b/drivers/net/phy/Kconfig
+@@ -242,10 +242,11 @@
+ 
+ config BCM63XX_PHY
+ 	tristate "Broadcom 63xx SOCs internal PHY"
+-	depends on BCM63XX || COMPILE_TEST
++	depends on BCM63XX || BMIPS_GENERIC || COMPILE_TEST
+ 	select BCM_NET_PHYLIB
+ 	help
+-	  Currently supports the 6348 and 6358 PHYs.
++	  Currently supports the 6348 and 6358 PHYs, and the internal switch
++	  PHYs of the 6318/6328/6362/6368/63268 SoCs.
+ 
+ config BCM7XXX_PHY
+ 	tristate "Broadcom 7xxx SOCs internal PHYs"
+--- a/drivers/net/phy/bcm63xx.c
++++ b/drivers/net/phy/bcm63xx.c
+@@ -4,6 +4,7 @@
+  */
+ #include "bcm-phy-lib.h"
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/phy.h>
+ 
+ #define MII_BCM63XX_IR		0x1a	/* interrupt register */
+@@ -69,6 +70,113 @@
+ 	return phy_write(phydev, MII_BCM63XX_IR, reg);
+ }
+ 
++/*
++ * The internal switch PHYs of the 6318/6328/6362/6368/63268 SoCs are not
++ * covered by the IDs above. The 10/100 EPHYs only exist behind the ROBOSW
++ * MDIO mux and the Gigabit GPHYs report the same OUI and model as external
++ * Broadcom PHYs, so neither can be told apart from another PHY by its ID.
++ * Match them by their position in the device tree instead, and enable the
++ * hardware auto power-down (APD) that the vendor SDK programs on all of
++ * these SoCs: a PHY without a link then drops into its low power state and
++ * wakes up again on energy detect instead of staying powered all the time.
++ * The EPHYs hide the APD bit in a test mode register window, the GPHYs use
++ * the standard BCM54xx shadow register 0x0a.
++ */
++#define MII_BCM63XX_TEST		0x1f
++#define MII_BCM63XX_TEST_APD		0x008b
++#define MII_BCM63XX_TEST_EXIT		0x000b
++#define MII_BCM63XX_EPHY_PWR		0x1b
++#define MII_BCM63XX_EPHY_APD		0x7001
++#define MII_BCM63XX_EPHY_APD_EN		BIT(5)
++#define MII_BCM63XX_GPHY_WAKEUP_84MS	BIT(0)
++
++static bool bcm63xx_is_switch_phy(struct phy_device *phydev)
++{
++	struct device_node *mdio_np, *mux_np;
++	bool ret = false;
++	u32 reg;
++
++	/* PHY node -> internal mux channel -> MDIO mux controller */
++	mdio_np = of_get_parent(phydev->mdio.dev.of_node);
++	if (!mdio_np)
++		return false;
++
++	mux_np = of_get_parent(mdio_np);
++	if (mux_np &&
++	    of_device_is_compatible(mux_np, "brcm,bcm6368-mdio-mux") &&
++	    !of_property_read_u32(mdio_np, "reg", &reg) && reg == 0)
++		ret = true;
++
++	of_node_put(mux_np);
++	of_node_put(mdio_np);
++
++	return ret;
++}
++
++static int bcm63xx_ephy_enable_apd(struct phy_device *phydev)
++{
++	int err;
++
++	err = phy_write(phydev, MII_BCM63XX_TEST, MII_BCM63XX_TEST_APD);
++	if (err)
++		return err;
++
++	err = phy_write(phydev, MII_BCM63XX_EPHY_PWR,
++			MII_BCM63XX_EPHY_APD | MII_BCM63XX_EPHY_APD_EN);
++	if (err)
++		return err;
++
++	return phy_write(phydev, MII_BCM63XX_TEST, MII_BCM63XX_TEST_EXIT);
++}
++
++static int bcm63xx_gphy_enable_apd(struct phy_device *phydev)
++{
++	int val;
++
++	/* Let the DLL be powered down together with the rest of the PHY */
++	val = bcm_phy_read_shadow(phydev, BCM54XX_SHD_SCR3);
++	if (val < 0)
++		return val;
++
++	val |= BCM54XX_SHD_SCR3_DLLAPD_DIS;
++	val = bcm_phy_write_shadow(phydev, BCM54XX_SHD_SCR3, val);
++	if (val)
++		return val;
++
++	/* APD, single link pulse wake-up and the 84 ms wake-up timer: the
++	 * vendor SDK programs the same value (0xa921 in register 0x1c).
++	 */
++	val = bcm_phy_read_shadow(phydev, BCM54XX_SHD_APD);
++	if (val < 0)
++		return val;
++
++	val &= BCM_APD_CLR_MASK;
++	val |= BCM54XX_SHD_APD_EN | BCM_APD_SINGLELP_EN |
++	       MII_BCM63XX_GPHY_WAKEUP_84MS;
++
++	return bcm_phy_write_shadow(phydev, BCM54XX_SHD_APD, val);
++}
++
++static int bcm63xx_switch_config_init(struct phy_device *phydev)
++{
++	/* Only the GPHY of these SoCs is a Gigabit PHY */
++	if (linkmode_test_bit(ETHTOOL_LINK_MODE_1000baseT_Full_BIT,
++			      phydev->supported))
++		return bcm63xx_gphy_enable_apd(phydev);
++
++	return bcm63xx_ephy_enable_apd(phydev);
++}
++
++static int bcm63xx_phy_match(struct phy_device *phydev,
++			     const struct phy_driver *phydrv)
++{
++	/* A zero mask marks the entry that is matched by device tree */
++	if (!phydrv->phy_id_mask)
++		return bcm63xx_is_switch_phy(phydev);
++
++	return genphy_match_phy_device(phydev, phydrv);
++}
++
+ static struct phy_driver bcm63xx_driver[] = {
+ {
+ 	.phy_id		= 0x00406000,
+@@ -89,6 +197,17 @@
+ 	.config_init	= bcm63xx_config_init,
+ 	.config_intr	= bcm63xx_config_intr,
+ 	.handle_interrupt = bcm_phy_handle_interrupt,
++}, {
++	/*
++	 * Internal switch PHYs, matched by device tree, see above.
++	 */
++	.phy_id		= 0,
++	.phy_id_mask	= 0,
++	.name		= "Broadcom BCM63xx internal switch PHY",
++	.match_phy_device = bcm63xx_phy_match,
++	.config_init	= bcm63xx_switch_config_init,
++	.suspend	= genphy_suspend,
++	.resume		= genphy_resume,
+ } };
+ 
+ module_phy_driver(bcm63xx_driver);
