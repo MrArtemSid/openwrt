@@ -14,11 +14,13 @@
 #include <linux/ethtool.h>
 #include <linux/if_vlan.h>
 #include <linux/interrupt.h>
+#include <linux/mfd/syscon.h>
 #include <linux/of_clk.h>
 #include <linux/of_net.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
 #include <linux/reset.h>
 
 /* TODO: Bigger frames may work but we do not trust that they are safe on all
@@ -910,6 +912,33 @@ static const struct net_device_ops bcm6368_enetsw_ops = {
 	.ndo_start_xmit = bcm6368_enetsw_start_xmit,
 };
 
+/*
+ * The switch forwarding has to be enabled in the GPIO/switch control block.
+ * The TP-Link CFE does not do that for its OpenWrt boot chain, so packets are
+ * dropped by the ROBOSW unless these bits are set.
+ */
+#define BCM63268_ROBOSW_SW_CTRL_REG		0x40
+#define BCM63268_ROBOSW_MII_DUMB_FWDG_EN	BIT(0)
+#define BCM63268_ROBOSW_HW_FWDG_EN		BIT(3)
+
+static void bcm6368_enetsw_init_robosw(struct device *dev)
+{
+	struct regmap *syscon;
+	u32 mask = BCM63268_ROBOSW_MII_DUMB_FWDG_EN |
+		   BCM63268_ROBOSW_HW_FWDG_EN;
+
+	if (!of_device_is_compatible(dev->of_node, "brcm,bcm63268-enetsw"))
+		return;
+
+	syscon = syscon_regmap_lookup_by_compatible("brcm,bcm63268-gpio-sysctl");
+	if (IS_ERR(syscon)) {
+		dev_warn(dev, "switch control unavailable, forwarding may be off\n");
+		return;
+	}
+
+	regmap_update_bits(syscon, BCM63268_ROBOSW_SW_CTRL_REG, mask, mask);
+}
+
 static int bcm6368_enetsw_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1048,6 +1077,8 @@ static int bcm6368_enetsw_probe(struct platform_device *pdev)
 			return ret;
 		}
 	}
+
+	bcm6368_enetsw_init_robosw(dev);
 
 	num_resets = of_count_phandle_with_args(node, "resets",
 						"#reset-cells");
