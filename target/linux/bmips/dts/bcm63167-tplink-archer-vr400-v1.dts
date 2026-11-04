@@ -60,6 +60,8 @@
 	 * ships as brcm/bcm4360-vr400-sprom.bin. b43 reads the dev_id word
 	 * itself and sees a 5 GHz-only 2x2 BCM4352, which is what the board
 	 * has.
+	 *
+	 * The MAC address is base + 3 (see the layout comment on &ethernet).
 	 */
 	bcm4360-sprom {
 		compatible = "brcm,bcma-sprom";
@@ -67,7 +69,7 @@
 		pci-bus = <1>;
 		pci-dev = <0>;
 
-		nvmem-cells = <&macaddr_cferom_6a0 1>;
+		nvmem-cells = <&macaddr_nvram_1f100 3>;
 		nvmem-cell-names = "mac-address";
 
 		brcm,sprom = "brcm/bcm4360-vr400-sprom.bin";
@@ -79,13 +81,15 @@
 	 * package (PA calibration included) and shipped by
 	 * broadcom-63268-sprom; the blob is bound to the bcma bus that the
 	 * wlan SHIM driver instantiates, hence the phandle match.
+	 *
+	 * The MAC address is base + 2 (see the layout comment on &ethernet).
 	 */
 	wlan-sprom {
 		compatible = "brcm,bcma-sprom";
 
 		bcma-bus = <&wlan>;
 
-		nvmem-cells = <&macaddr_cferom_6a0 0>;
+		nvmem-cells = <&macaddr_nvram_1f100 2>;
 		nvmem-cell-names = "mac-address";
 
 		brcm,sprom = "brcm/bcm63268-sprom.bin";
@@ -99,7 +103,20 @@
 &ethernet {
 	status = "okay";
 
-	nvmem-cells = <&macaddr_cferom_6a0 0>;
+	/*
+	 * MAC layout, as assigned by the stock firmware. The base address
+	 * is the one the stock kernel reads (kerSysGetMacAddrFromFlash())
+	 * from the "nvram" partition, flash 0xFDF100 = partition offset
+	 * 0x1f100 (macaddr_nvram_1f100 below). The "Base MAC Address"
+	 * that CFE keeps at 0x6a0 of the cfe partition is the generic
+	 * Broadcom placeholder on this unit and is not used.
+	 *
+	 *   base + 0  eth0, br-lan, lan1..lan3
+	 *   base + 1  wan (DSA port 3, nvmem-cells below)
+	 *   base + 2  wlan-sprom  (2.4 GHz, on-chip)
+	 *   base + 3  bcm4360-sprom (5 GHz, PCIe)
+	 */
+	nvmem-cells = <&macaddr_nvram_1f100 0>;
 	nvmem-cell-names = "mac-address";
 };
 
@@ -139,9 +156,14 @@
 			/*
 			 * TP-Link image (0x200 byte header + BCM payload) plus the
 			 * 16 MiB flash layout of the stock firmware:
-			 *   cfe    0x000000 - 0x020000   (NVRAM_DATA @0x580, MAC @0x6a0)
+			 *   cfe    0x000000 - 0x020000   (NVRAM_DATA @0x580; the
+			 *                                 "Base MAC Address" @0x6a0 is
+			 *                                 the generic Broadcom
+			 *                                 placeholder on this unit and
+			 *                                 is not used)
 			 *   linux  0x020000 - 0xfc0000
-			 *   nvram  0xfc0000 - 0x1000000  (PSI 48 KiB @0xff4000,
+			 *   nvram  0xfc0000 - 0x1000000  (factory MAC @0x1f100,
+			 *                                 PSI 48 KiB @0xff4000,
 			 *                                 scratch 8 KiB @0xff2000)
 			 */
 			partition@20000 {
@@ -153,6 +175,24 @@
 			partition@fc0000 {
 				label = "nvram";
 				reg = <0xfc0000 0x040000>;
+
+				/*
+				 * Factory MAC address, 50:c7:bf:xx:xx:xx on this
+				 * unit: flash 0xFDF100, i.e. 0x1f100 into the
+				 * partition. Stock reads it from exactly here
+				 * for the switch ports.
+				 */
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					macaddr_nvram_1f100: macaddr@1f100 {
+						compatible = "mac-base";
+						reg = <0x1f100 0x6>;
+						#nvmem-cell-cells = <1>;
+					};
+				};
 			};
 		};
 	};
@@ -294,6 +334,17 @@
 
 			phy-handle = <&phy4>;
 			phy-mode = "gmii";
+
+			/*
+			 * The WAN port does not use the conduit's address:
+			 * stock derives it from the LAN MAC and bumps the
+			 * last octet until it is 2 mod 4, which for the
+			 * factory base 50:c7:bf:93:41:ea is base + 1
+			 * (see &ethernet). DSA picks this up through
+			 * of_get_mac_address() in dsa_port_parse_of().
+			 */
+			nvmem-cells = <&macaddr_nvram_1f100 1>;
+			nvmem-cell-names = "mac-address";
 		};
 	};
 };
