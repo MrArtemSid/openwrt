@@ -35,6 +35,10 @@ tplink,archer-vr400-v1)
 	ucidef_set_led_netdev "lan4" "LAN4" "green:lan4" "wan"
 	ucidef_set_led_usbport "usb" "USB" "green:usb" "usb1-port1"
 	ucidef_set_led_netdev "wan" "WAN" "green:wan" "wan"
+	# phy0 is the PCIe BCM4352 (5 GHz), phy1 the SoC-integrated 2.4 GHz
+	# radio: bcma-pci-bridge probes before the in-SoC bcma host
+	ucidef_set_led_wlan "wlan2g" "WLAN2G" "green:wifi2g" "phy1radio"
+	ucidef_set_led_wlan "wlan5g" "WLAN5G" "green:wifi5g" "phy0radio"
 	;;
 esac
 
