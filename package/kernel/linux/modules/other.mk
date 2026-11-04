@@ -436,6 +436,11 @@ $(eval $(call KernelPackage,ssb))
 define KernelPackage/bcma
   SUBMENU:=$(OTHER_MENU)
   TITLE:=BCMA support
+  # Reworked by the bmips WLAN support (BCMA_HOST_SOC + the SPROM revision 11
+  # fields in struct ssb_sprom), so it must outrank the 6.12.112-r1 package in
+  # the release feed: a module built against the unpatched bcma_bus layout
+  # reads the wrong offsets.
+  PKG_RELEASE:=2
   DEPENDS:=@PCI_SUPPORT @!TARGET_bcm47xx @!TARGET_bcm53xx
   KCONFIG:=\
 	CONFIG_BCMA \
@@ -444,10 +449,10 @@ define KernelPackage/bcma
 	CONFIG_BCMA_FALLBACK_SPROM=y \
 	CONFIG_BCMA_HOST_PCI_POSSIBLE=y \
 	CONFIG_BCMA_HOST_PCI=y \
-	CONFIG_BCMA_HOST_SOC=n \
 	CONFIG_BCMA_DRIVER_MIPS=n \
 	CONFIG_BCMA_DRIVER_PCI_HOSTMODE=n \
 	CONFIG_BCMA_DRIVER_GMAC_CMN=n \
+	CONFIG_BCMA_SFLASH=n \
 	CONFIG_BCMA_DEBUG=n
   FILES:=$(LINUX_DIR)/drivers/bcma/bcma.ko
   AUTOLOAD:=$(call AutoLoad,29,bcma)
@@ -458,6 +463,30 @@ define KernelPackage/bcma/description
 endef
 
 $(eval $(call KernelPackage,bcma))
+
+# PKG_RELEASE is picked up by the KernelPackage macro when it is evaluated, so
+# drop it again: only kmod-bcma is shipped in a locally patched flavour that
+# has to outrank the official build.
+PKG_RELEASE:=
+
+
+define KernelPackage/bcm6362-wlan-shim
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=BCM6362/BCM63268 on-chip WLAN SHIM bridge
+  DEPENDS:=@TARGET_bmips +kmod-bcma
+  KCONFIG:=CONFIG_BCM6362_WLAN_SHIM
+  FILES:=$(LINUX_DIR)/drivers/bus/bcm6362-wlan-shim.ko
+  AUTOLOAD:=$(call AutoLoad,30,bcm6362-wlan-shim)
+endef
+
+define KernelPackage/bcm6362-wlan-shim/description
+ Bring-up driver for the SHIM bridge gating the integrated 2.4 GHz WLAN
+ block of the BCM6362/BCM63268 SoCs. Loaded from rootfs as a module so
+ bcma (and the firmware-backed SPROM fallback) come up after the
+ filesystem is mounted.
+endef
+
+$(eval $(call KernelPackage,bcm6362-wlan-shim))
 
 
 define KernelPackage/mfd

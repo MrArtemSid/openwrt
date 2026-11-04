@@ -1,0 +1,43 @@
+bus: add BCM6362/BCM63268 on-chip WLAN SHIM bridge driver
+
+The BCM6362 and BCM63268 integrate a 2.4 GHz WLAN block whose register
+backplane is a Broadcom AMBA (AXI/OCP) backplane sitting on the SoC ubus
+behind a small SHIM bridge that gates clocks and holds the WLAN macro in
+reset until software releases it. CFE does not bring this block up.
+
+Add the Kconfig symbol and the Makefile hook for the bring-up driver.
+
+Signed-off-by: MrArtemSid <artem.sid.key@gmail.com>
+
+---
+--- a/drivers/bus/Kconfig
++++ b/drivers/bus/Kconfig
+@@ -38,6 +38,18 @@ config BRCMSTB_GISB_ARB
+ 	  arbiter. This driver provides timeout and target abort error handling
+ 	  and internal bus master decoding.
+ 
++config BCM6362_WLAN_SHIM
++	tristate "BCM6362/BCM63268 on-chip WLAN SHIM bridge"
++	depends on BMIPS_GENERIC || COMPILE_TEST
++	depends on OF
++	select BCMA
++	select BCMA_HOST_SOC
++	help
++	  Bring-up driver for the SHIM bridge that gates the integrated
++	  2.4 GHz WLAN block of the BCM6362 and BCM63268 SoCs. Once the
++	  SHIM is up the driver instantiates a brcm,bus-axi child probed
++	  by bcma.
++
+ config BT1_APB
+ 	bool "Baikal-T1 APB-bus driver"
+ 	depends on MIPS_BAIKAL_T1 || COMPILE_TEST
+--- a/drivers/bus/Makefile
++++ b/drivers/bus/Makefile
+@@ -13,6 +13,7 @@ obj-$(CONFIG_MOXTET)		+= moxtet.o
+ # DPAA2 fsl-mc bus
+ obj-$(CONFIG_FSL_MC_BUS)	+= fsl-mc/
+ 
++obj-$(CONFIG_BCM6362_WLAN_SHIM)	+= bcm6362-wlan-shim.o
+ obj-$(CONFIG_BT1_APB)		+= bt1-apb.o
+ obj-$(CONFIG_BT1_AXI)		+= bt1-axi.o
+ obj-$(CONFIG_IMX_WEIM)		+= imx-weim.o
