@@ -20,6 +20,25 @@ config KERNEL_BUILD_DOMAIN
 	  returned by 'uname -a' on running systems.
 	  If not set, uses system hostname at build time.
 
+config VERMAGIC_OVERRIDE
+	string "Force the kernel ABI hash"
+	default ""
+	help
+	  The kernel ABI hash is the MD5 over the set of =y/=m options in the
+	  generated kernel configuration. It names the kmods directory of the
+	  release feed and it is part of the kernel package version, which is
+	  what makes the package manager refuse a module that was built for a
+	  different kernel configuration.
+
+	  A target that carries local kernel options but still has to install
+	  kmod-* packages from an official release repository pins the
+	  published hash here. Leave it empty to compute the hash from the
+	  configuration.
+
+	  Do not set this unless you know the two configurations are ABI
+	  compatible: a wrong value silently accepts modules the running
+	  kernel cannot load.
+
 config KERNEL_PRINTK
 	bool "Enable support for printk"
 	default y

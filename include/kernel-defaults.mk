@@ -126,7 +126,15 @@ define Kernel/Configure/Default
 		cp $(LINUX_DIR)/.config.set $(LINUX_DIR)/.config.prev; \
 	}
 	$(_SINGLE) [ -d $(LINUX_DIR)/user_headers ] || $(KERNEL_MAKE) $(if $(findstring uml,$(BOARD)),ARCH=$(ARCH)) INSTALL_HDR_PATH=$(LINUX_DIR)/user_headers headers_install
-	grep '=[ym]' $(LINUX_DIR)/.config.set | LC_ALL=C sort | $(MKHASH) md5 > $(LINUX_DIR)/.vermagic
+	# CONFIG_VERMAGIC_OVERRIDE pins the hash computed below. It exists for
+	# targets that must install kmods from an official release feed while
+	# carrying local kernel options, so their own ABI hash cannot match the
+	# published one; see the option's help text.
+	@if [ -n "$(call qstrip,$(CONFIG_VERMAGIC_OVERRIDE))" ]; then \
+		echo "$(call qstrip,$(CONFIG_VERMAGIC_OVERRIDE))" > $(LINUX_DIR)/.vermagic; \
+	else \
+		grep '=[ym]' $(LINUX_DIR)/.config.set | LC_ALL=C sort | $(MKHASH) md5 > $(LINUX_DIR)/.vermagic; \
+	fi
 endef
 
 define Kernel/Configure/Initramfs
