@@ -1,0 +1,287 @@
+From: MrArtemSid <artem.sid.key@gmail.com>
+Subject: [PATCH] b43: enable PCIe ASPM L1 on the AC-PHY link, and say why when not
+
+CONFIG_PCIEASPM is not set in the bmips kernel configuration, so the ASPM
+core is not built and nothing ever sets the L1 enable bits on this link: the
+WiFi's PCIe core stays in L0 between frames and burns its share of the
+board's heat for nothing.
+
+The vendor driver does the same job from its own code
+(pcie_war_ovr_aspm_update() for the D11 PCIe core); this does it through the
+standard Link Control registers, which is what the ASPM core would write, and
+only with b43 --aspm_l1=1.
+
+The first cut of this patch never ran and never printed a line: the call sat
+at the top of b43_wireless_core_attach(), before b43_phy_versioning(), and
+phy->type is still 0 (B43_PHYTYPE_A) at that point, so the
+"phy->type == B43_PHYTYPE_AC" test could not match on any device and the
+function was dead code. The call now sits right after b43_phy_versioning(),
+where the type is known, and the non-AC case logs the type it saw instead of
+returning wordlessly.
+
+Every other way out of the function now says why at info level too: no
+parameter, not bcma, bcma host not PCI, no PCI device above the core,
+not a PCIe function, unreadable LNKCAP, no L1 advertised by the endpoint,
+write that did not stick. It also prints the endpoint's LNKCAP/LNKCTL/LNKSTA
+and the first 64 bytes of its config space, so the capability list can be
+read from dmesg on this box, which has no lspci.
+
+Both ends are checked before anything is written: the endpoint must advertise
+L1 in Link Capabilities, and the root port is written only when its config
+space answers a PCIe capability read and advertises L1 too. The root port is
+skipped rather than written blindly because the bcm6328 controller emulates
+the RC's config space out of its own register block, and every register
+written is read back and logged.
+
+Off by default: an L1 handshake the SoC's PCIe core cannot complete would
+park the link, and that is a reboot, so the parameter is the switch.
+
+Verified: compiles. Not measured on hardware.
+
+Signed-off-by: MrArtemSid <artem.sid.key@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/b43/main.c
++++ b/drivers/net/wireless/broadcom/b43/main.c
+@@ -30,6 +30,7 @@
+ #include <linux/workqueue.h>
+ #include <linux/skbuff.h>
+ #include <linux/io.h>
++#include <linux/pci.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/slab.h>
+ #include <linux/unaligned.h>
+@@ -138,6 +139,21 @@
+ module_param_named(ac_chains, b43_modparam_ac_chains, int, 0444);
+ MODULE_PARM_DESC(ac_chains, "AC-PHY chain masks, low nibble TX, high nibble RX (0=all wired)");
+ 
++/*
++ * PCIe ASPM L1 on the link to the AC device, off by default.
++ *
++ * CONFIG_PCIEASPM is not set in the bmips kernel configuration, so
++ * drivers/pci/pcie/aspm.c is not built and nothing ever programs the L1
++ * enable bits: the link stays in L0 between frames and the WiFi's PCIe core
++ * burns its share of the board's heat for nothing. The vendor driver does
++ * the same job from its own code (pcie_war_ovr_aspm_update() in nicpci.c),
++ * also outside the ASPM core; this writes the standard Link Control
++ * registers, which is what the ASPM core would write.
++ */
++static int b43_modparam_aspm_l1;
++module_param_named(aspm_l1, b43_modparam_aspm_l1, int, 0644);
++MODULE_PARM_DESC(aspm_l1, "Enable PCIe ASPM L1 on the link to the AC-PHY (0=off)");
++
+ #ifdef CPTCFG_B43_BCMA
+ static const struct bcma_device_id b43_bcma_tbl[] = {
+ 	BCMA_CORE(BCMA_MANUF_BCM, BCMA_CORE_80211, 0x11, BCMA_ANY_CLASS),
+@@ -7498,6 +7514,192 @@
+ 	B43_WARN_ON(1);
+ }
+ 
++#ifdef CPTCFG_B43_BCMA
++/* Name the ASPM support an LNKCAP register advertises. */
++static const char *b43_pcie_aspm_name(u32 lnkcap)
++{
++	switch ((lnkcap & PCI_EXP_LNKCAP_ASPMS) >> 10) {
++	case 0:
++		return "no ASPM";
++	case 1:
++		return "L0s only";
++	case 2:
++		return "L1 only";
++	case 3:
++		return "L0s+L1";
++	}
++	return "reserved";
++}
++
++/*
++ * L1 has bit 1 in both encodings, the ASPM support field of LNKCAP and the
++ * ASPMC field of LNKCTL, so the LNKCTL mask can be reused here.
++ */
++static bool b43_pcie_aspm_l1_supported(u32 lnkcap)
++{
++	return ((lnkcap & PCI_EXP_LNKCAP_ASPMS) >> 10) & PCI_EXP_LNKCTL_ASPM_L1;
++}
++
++/* The first 64 bytes of config space, so the capability list can be read
++ * from dmesg on a box that has no lspci. */
++static void b43_pcie_dump_cfg(struct b43_wldev *dev, struct pci_dev *pdev)
++{
++	u32 v[4];
++	int i;
++
++	for (i = 0; i < 16; i++) {
++		if (pci_read_config_dword(pdev, i * 4, &v[i & 3]))
++			v[i & 3] = 0;
++		if ((i & 3) == 3)
++			b43info(dev->wl,
++				"PCIE: %s cfg 0x%02x: %08x %08x %08x %08x\n",
++				pci_name(pdev), (i - 3) * 4, v[0], v[1], v[2], v[3]);
++	}
++}
++
++/*
++ * PCIe ASPM L1 on the link to the AC device, for b43_modparam_aspm_l1.
++ *
++ * Every way out of here says why in one line at info level: the parameter is
++ * set by hand on a box without lspci, and a silent return is
++ * indistinguishable from a driver that never ran.
++ *
++ * The endpoint is the PCI function the bcma-pci bridge bound to, found by
++ * walking up from the bcma core device: with a PCI host the bus device is
++ * the PCI function itself, but the core's parent is the bus device, so the
++ * PCI device is not always the immediate parent. The root port is written
++ * only if its config space answers a PCIe capability read, because the
++ * bcm6328 controller emulates the RC's config space out of its own register
++ * block and an unconditional write there would land on a bridge register.
++ */
++static void b43_pci_aspm_l1(struct b43_wldev *dev)
++{
++	struct bcma_device *core;
++	struct bcma_bus *bus;
++	struct pci_dev *pdev = NULL, *rp;
++	struct device *d;
++	u32 lnkcap = 0, rlnkcap = 0;
++	u16 lnkctl = 0, rlnkctl = 0, lnksta = 0;
++	bool ep_ok, rp_ok = false;
++
++	if (!b43_modparam_aspm_l1) {
++		b43info(dev->wl, "PCIE: aspm_l1=0, the link is left as the firmware left it\n");
++		return;
++	}
++
++	if (dev->dev->bus_type != B43_BUS_BCMA) {
++		b43info(dev->wl, "PCIE: ASPM L1 not enabled: the device is not on bcma\n");
++		return;
++	}
++
++	core = dev->dev->bdev;
++	bus = core->bus;
++	if (bus->hosttype != BCMA_HOSTTYPE_PCI) {
++		b43info(dev->wl,
++			"PCIE: ASPM L1 not enabled: the bcma host is type %d, not PCI\n",
++			bus->hosttype);
++		return;
++	}
++
++	for (d = core->dev.parent; d; d = d->parent) {
++		if (dev_is_pci(d)) {
++			pdev = to_pci_dev(d);
++			break;
++		}
++	}
++	if (!pdev) {
++		b43info(dev->wl,
++			"PCIE: ASPM L1 not enabled: no PCI device above %s\n",
++			dev_name(&core->dev));
++		return;
++	}
++	if (!pci_is_pcie(pdev)) {
++		b43info(dev->wl,
++			"PCIE: ASPM L1 not enabled: %s is not a PCIe function\n",
++			pci_name(pdev));
++		return;
++	}
++	if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &lnkcap)) {
++		b43info(dev->wl,
++			"PCIE: ASPM L1 not enabled: %s LNKCAP is unreadable\n",
++			pci_name(pdev));
++		return;
++	}
++
++	pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &lnkctl);
++	pcie_capability_read_word(pdev, PCI_EXP_LNKSTA, &lnksta);
++	b43info(dev->wl,
++		"PCIE: %s: LNKCAP 0x%08x (%s), LNKCTL 0x%04x, LNKSTA 0x%04x (speed %u, width %u)\n",
++		pci_name(pdev), lnkcap, b43_pcie_aspm_name(lnkcap), lnkctl,
++		lnksta, lnksta & PCI_EXP_LNKSTA_CLS,
++		(lnksta & PCI_EXP_LNKSTA_NLW) >> 4);
++	b43_pcie_dump_cfg(dev, pdev);
++
++	rp = pci_upstream_bridge(pdev);
++	if (!rp) {
++		b43info(dev->wl,
++			"PCIE: %s is on the root bus, there is no upstream port to program\n",
++			pci_name(pdev));
++	} else if (!pci_is_pcie(rp)) {
++		b43info(dev->wl,
++			"PCIE: upstream %s has no PCIe capability, its LNKCTL is not touched\n",
++			pci_name(rp));
++		rp = NULL;
++	} else if (pcie_capability_read_dword(rp, PCI_EXP_LNKCAP, &rlnkcap)) {
++		b43info(dev->wl,
++			"PCIE: %s LNKCAP is unreadable (emulated config space?), its LNKCTL is not touched\n",
++			pci_name(rp));
++		rp = NULL;
++	} else {
++		pcie_capability_read_word(rp, PCI_EXP_LNKCTL, &rlnkctl);
++		b43info(dev->wl,
++			"PCIE: %s upstream of %s: LNKCAP 0x%08x (%s), LNKCTL 0x%04x\n",
++			pci_name(rp), pci_name(pdev), rlnkcap,
++			b43_pcie_aspm_name(rlnkcap), rlnkctl);
++	}
++
++	if (!b43_pcie_aspm_l1_supported(lnkcap)) {
++		b43info(dev->wl,
++			"PCIE: ASPM L1 not enabled: %s does not advertise it (LNKCAP 0x%08x)\n",
++			pci_name(pdev), lnkcap);
++		return;
++	}
++
++	pcie_capability_clear_and_set_word(pdev, PCI_EXP_LNKCTL,
++					   PCI_EXP_LNKCTL_ASPMC,
++					   PCI_EXP_LNKCTL_ASPM_L1);
++	pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &lnkctl);
++	ep_ok = (lnkctl & PCI_EXP_LNKCTL_ASPMC) == PCI_EXP_LNKCTL_ASPM_L1;
++
++	if (!ep_ok) {
++		b43info(dev->wl,
++			"PCIE: ASPM L1 not enabled: the write to %s LNKCTL did not stick (0x%04x)\n",
++			pci_name(pdev), lnkctl);
++		return;
++	}
++
++	if (rp && b43_pcie_aspm_l1_supported(rlnkcap)) {
++		pcie_capability_clear_and_set_word(rp, PCI_EXP_LNKCTL,
++						   PCI_EXP_LNKCTL_ASPMC,
++						   PCI_EXP_LNKCTL_ASPM_L1);
++		pcie_capability_read_word(rp, PCI_EXP_LNKCTL, &rlnkctl);
++		rp_ok = (rlnkctl & PCI_EXP_LNKCTL_ASPMC) ==
++			PCI_EXP_LNKCTL_ASPM_L1;
++	} else if (rp) {
++		b43info(dev->wl,
++			"PCIE: %s does not advertise ASPM L1 (LNKCAP 0x%08x), its LNKCTL is left alone: L1 will not engage\n",
++			pci_name(rp), rlnkcap);
++	}
++
++	b43info(dev->wl,
++		"PCIE: ASPM L1 enabled on %s: LNKCTL 0x%04x, %s %s LNKCTL 0x%04x\n",
++		pci_name(pdev), lnkctl,
++		rp ? pci_name(rp) : "no root port",
++		!rp ? "" : rp_ok ? "(enabled)" : "(not enabled)",
++		rlnkctl);
++}
++#endif /* CPTCFG_B43_BCMA */
++
+ static int b43_wireless_core_attach(struct b43_wldev *dev)
+ {
+ 	struct b43_wl *wl = dev->wl;
+@@ -7550,6 +7752,19 @@
+ 	if (err)
+ 		goto err_powerdown;
+ 
++	/*
++	 * PCIe ASPM L1, once per probe. This has to come after
++	 * b43_phy_versioning(): phy->type is 0 until it has run, so a test for
++	 * B43_PHYTYPE_AC placed at the top of this function never matched on
++	 * any device.
++	 */
++	if (phy->type == B43_PHYTYPE_AC)
++		b43_pci_aspm_l1(dev);
++	else if (b43_modparam_aspm_l1)
++		b43info(wl,
++			"PCIE: aspm_l1=1 but the PHY is 0x%02x, not AC: link left alone\n",
++			phy->type);
++
+ 	/* Get real info about supported bands */
+ 	b43_supported_bands(dev, &have_2ghz_phy, &have_5ghz_phy);
+ 
