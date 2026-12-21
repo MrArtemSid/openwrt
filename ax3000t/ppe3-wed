@@ -1,0 +1,20 @@
+#!/bin/sh /etc/rc.common
+# One boot only; never reload the radio or restart the network.
+START=09
+boot() {
+	local mod=/etc/modules.d/mt7915e
+	local guard=/etc/.ppe3-wed-tried
+	local tmp=/tmp/ppe3-mt7915e
+	[ "$(cat /tmp/sysinfo/board_name)" = xiaomi,mi-router-ax3000t-ubootmod ] || return 0
+	[ ! -d /sys/module/mt7915e ] || return 0
+	[ "$(cat "$mod")" = mt7915e ] || return 0
+	[ -d /overlay/upper ] || return 0
+	[ -d /overlay/upper/etc/.ppe3-wed-armed ] || return 0
+	mkdir "$guard" 2>/dev/null || return 0
+	rmdir /etc/.ppe3-wed-armed || return 0
+	sync
+	[ -d "/overlay/upper$guard" ] || return 0
+	(umask 077; set -C; printf '%s\n' 'mt7915e wed_enable=1' > "$tmp") || return 0
+	mount -o bind "$tmp" "$mod" || return 0
+	logger -t ppe3 'WED trial for this boot only; power cycle to revert'
+}
