@@ -1,0 +1,21 @@
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -498,6 +498,8 @@
+ {
+ 	int type = mtk_get_ib1_pkt_type(eth, entry->ib1);
+ 
++	if (type == MTK_PPE_PKT_TYPE_IPV6_6RD)
++		return offsetof(struct mtk_foe_entry, ipv6_6rd.hdr_csum);
+ 	if (type > MTK_PPE_PKT_TYPE_IPV4_DSLITE)
+ 		return offsetof(struct mtk_foe_entry, ipv6._rsv);
+ 	else
+@@ -508,7 +510,8 @@
+ mtk_flow_entry_match(struct mtk_eth *eth, struct mtk_flow_entry *entry,
+ 		     struct mtk_foe_entry *data, int len)
+ {
+-	if ((data->ib1 ^ entry->data.ib1) & MTK_FOE_IB1_UDP)
++	if ((data->ib1 ^ entry->data.ib1) &
++	    (mtk_get_ib1_pkt_type_mask(eth) | MTK_FOE_IB1_UDP))
+ 		return false;
+ 
+ 	return !memcmp(&entry->data.data, &data->data, len - 4);

@@ -1,0 +1,2 @@
+OpenWrt 25.12.6 / AX3000T U-Boot layout / PPE2-lab squashfs sysupgrade
+Experimental wired lab only. No automatic 6in4 binding. Do not enable the trial on a production network.
