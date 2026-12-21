@@ -5,6 +5,9 @@ The release and rebuild instructions below describe **PPE1**. The optional
 Use 993–994 for the [isolated PPE2 fixture](PPE2.md), or 993–995 for the
 [PPE3 TX experiment](PPE3.md). Do not combine their image markers.
 
+See [PPE4 through PPE4.4](PPE4.md) for the optional passive observers,
+WED measurements and selective software SIT forwarding tests.
+
 ## PPE1 release
 
 **Only `xiaomi,mi-router-ax3000t-ubootmod` (OpenWrt U-Boot layout).** Not
