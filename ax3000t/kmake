@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+export LC_ALL=C SOURCE_DATE_EPOCH=1792273538 TZ=UTC
+export STAGING_DIR="$PWD/sdk/staging_dir/target-aarch64_cortex-a53_musl"
+export PATH="$PWD/sdk/staging_dir/toolchain-aarch64_cortex-a53_gcc-14.3.0_musl/bin:$PATH"
+export KBUILD_BUILD_TIMESTAMP="$(date -u -d @$SOURCE_DATE_EPOCH '+%a %b %e %T %Y')"
+exec env -u CC -u CXX nice -n 10 make -j12 -C linux-6.12.112 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- KERNELRELEASE=6.12.112 KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=buildhost KBUILD_BUILD_VERSION=0 KBUILD_HAVE_NLS=no PAHOLE=false KCFLAGS="-fmacro-prefix-map=$PWD=target-aarch64_cortex-a53_musl -fno-caller-saves" cmd_syscalls= "$@"
