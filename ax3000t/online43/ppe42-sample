@@ -1,0 +1,23 @@
+#!/bin/sh
+# One bounded passive pair. Refuse unstable results, never change the datapath.
+set -eu
+[ "$#" -eq 0 ] || exit 2
+[ "$(cat /tmp/sysinfo/board_name)" = xiaomi,mi-router-ax3000t-ubootmod ] || exit 2
+p=/sys/kernel/debug/ppe1/online42
+[ -r "$p" ] || { echo 'No Online PPE1 reader' >&2; exit 1; }
+boot=$(cat /proc/sys/kernel/random/boot_id)
+wed=$(cat /sys/module/mt7915e/parameters/wed_enable)
+sample() {
+ [ "$(cat /proc/sys/kernel/random/boot_id)" = "$boot" ] || return 1
+ [ "$(cat /sys/module/mt7915e/parameters/wed_enable)" = "$wed" ] || return 1
+ s=$(cat "$p") || return 1
+ printf '%s\n' "$s" | awk '
+ NR==1 {if(NF!=10 || $1!="invalid" || $3!="unb" || $5!="bnd" || $7!="fin" || $9!="changing" || $10!=0 || $2+$4+$6+$8!=16384) exit 1; u=$4; b=$6; for(i=2;i<=10;i+=2)if($i!~/^[0-9]+$/)exit 1}
+ NR==2 && $0!="sp unb5 unb6rd bnd5 bnd6rd" {exit 1}
+ NR>2 {if(NF!=5 || $1!=NR-3)exit 1; for(i=1;i<=5;i++)if($i!~/^[0-9]+$/)exit 1; u-=$2+$3;b-=$4+$5}
+ END {if(NR!=18 || u<0 || b<0)exit 1}' || { echo 'Unstable or invalid PPE1 sample; stopped' >&2; return 1; }
+ printf 'WED=%s\n%s\n' "$wed" "$s"
+}
+sample || exit 1
+sleep 1
+sample || exit 1
