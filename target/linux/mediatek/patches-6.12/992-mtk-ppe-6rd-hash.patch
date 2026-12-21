@@ -1,0 +1,25 @@
+Subject: [PATCH 2/2] net: ethernet: mtk_eth_soc: hash 6RD entries by the inner IPv6 tuple
+
+The 6RD entry shares the IPv6 address and port layout with the 5-tuple
+route. Five incoming TCP samples on MT7981 matched the same bucket
+calculation. This preparatory change does not enable tunnel binding.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -169,6 +169,7 @@
+ 			break;
+ 		case MTK_PPE_PKT_TYPE_IPV6_ROUTE_3T:
+ 		case MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T:
++		case MTK_PPE_PKT_TYPE_IPV6_6RD:
+ 			hv1 = e->ipv6.src_ip[3] ^ e->ipv6.dest_ip[3];
+ 			hv1 ^= e->ipv6.ports;
+ 
+@@ -179,7 +180,6 @@
+ 			hv3 ^= e->ipv6.src_ip[0];
+ 			break;
+ 		case MTK_PPE_PKT_TYPE_IPV4_DSLITE:
+-		case MTK_PPE_PKT_TYPE_IPV6_6RD:
+ 		default:
+ 			WARN_ON_ONCE(1);
+ 			return MTK_PPE_HASH_MASK;
