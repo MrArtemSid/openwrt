@@ -1,0 +1,24 @@
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -1105,12 +1105,16 @@
+ 				ret = ret < 0 ? -EINTR : 0;
+ 				break;
+ 			}
+-			ret = -ESTALE;
+-			if (!mtk_6rd_established(p->ct) || !rtnl_trylock())
++			ret = -ECONNABORTED;
++			if (!mtk_6rd_established(p->ct))
+ 				break;
+-			if (mtk_6rd_path(eth, p, &check) == wed &&
+-			    !memcmp(check.data, entry.data, sizeof(entry.data)))
+-				ret = 0;
++			ret = -EWOULDBLOCK;
++			if (!rtnl_trylock())
++				break;
++			ret = mtk_6rd_path(eth, p, &check);
++			if (ret >= 0)
++				ret = ret != wed || memcmp(check.data, entry.data,
++							   sizeof(entry.data)) ? -ENETRESET : 0;
+ 			rtnl_unlock();
+ 			if (ret)
+ 				break;

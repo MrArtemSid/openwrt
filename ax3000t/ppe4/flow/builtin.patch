@@ -1,0 +1,22 @@
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -28,6 +28,9 @@
+ 
+ #include "nf_internals.h"
+ 
++#define PPE4_SITE "ppe4_forward_shadow"
++#include "ppe4_shadow.h"
++
+ const struct nf_ipv6_ops __rcu *nf_ipv6_ops __read_mostly;
+ EXPORT_SYMBOL_GPL(nf_ipv6_ops);
+ 
+@@ -621,6 +624,9 @@
+ {
+ 	unsigned int verdict;
+ 	int ret;
++
++	if (!s && e->num_hook_entries)
++		ppe4_observe(skb, state);
+ 
+ 	for (; s < e->num_hook_entries; s++) {
+ 		verdict = nf_hook_entry_hookfn(&e->hooks[s], skb, state);

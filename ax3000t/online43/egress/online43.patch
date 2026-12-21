@@ -1,0 +1,425 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1960,6 +1960,9 @@
+ 	unsigned int header_len = 0;
+ 	bool gso = false;
+ 	int tx_num;
++
++	if (unlikely(READ_ONCE(eth->online43.until)))
++		mtk_online43_tx(eth, dev, skb);
+ 
+ 	if (skb_vlan_tag_present(skb) &&
+ 	    !eth_proto_is_802_3(eth_hdr(skb)->h_proto)) {
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1362,6 +1362,25 @@
+  * @soc:		Holding specific data among vaious SoCs
+  */
+ 
++enum online43_result {
++	O43_PATH, O43_VLAN, O43_L2, O43_OTHER, O43_IPV4, O43_IPV6,
++	O43_TCP, O43_SCOPE, O43_OFFSET, O43_GSO, O43_MTU, O43_PARTIAL,
++	O43_CSUM, O43_COPY, O43_OK,
++};
++
++struct online43_counts {
++	u64 seen, wan41, tuple, candidate, bytes;
++	u64 nonlinear, encap, df, syn, fin, rst, data;
++	u64 reject[O43_OK];
++	u32 tuple_any, tuple_all, reject_mask;
++};
++
++struct mtk_online43 {
++	spinlock_t lock; /* Protect the lease, generation and all counters. */
++	u64 until, epoch;
++	struct online43_counts counts;
++};
++
+ struct mtk_eth {
+ 	struct device			*dev;
+ 	struct device			*dma_dev;
+@@ -1427,7 +1446,11 @@
+ 		u8 qdma_hang_count;
+ 		u8 adma_hang_count;
+ 	} reset;
+-};
++	struct mtk_online43 online43;
++};
++
++void mtk_online43_tx(struct mtk_eth *eth, const struct net_device *dev,
++		     const struct sk_buff *skb);
+ 
+ /* struct mtk_mac -	the structure that holds the info about the MACs of the
+  *			SoC
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+@@ -6,6 +6,11 @@
+ #include <linux/of.h>
+ #include <linux/inet.h>
+ #include <linux/nsproxy.h>
++#include <linux/if_vlan.h>
++#include <linux/tcp.h>
++#include <linux/unaligned.h>
++#include <net/dsa.h>
++#include <net/ip6_checksum.h>
+ 
+ #include <net/ipv6.h>
+ 
+@@ -235,6 +240,343 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(online42);
+ 
++/* Online43: observation only, never a forwarding decision. */
++struct online43_sample {
++	bool wan41, tuple, df, syn, fin, rst, data;
++};
++
++static bool online43_public(u32 ip)
++{
++	/* Host order. Exclude special-use space, including shared addresses. */
++	return ip >> 24 && ip >> 24 != 10 && ip >> 24 != 127 &&
++	       ip >> 24 < 224 && (ip & 0xffc00000) != 0x64400000 &&
++	       (ip & 0xfff00000) != 0xac100000 && ip >> 16 != 0xc0a8 &&
++	       ip >> 16 != 0xa9fe && ip >> 8 != 0xc00000 &&
++	       ip >> 8 != 0xc00002 && ip >> 8 != 0xc05863 &&
++	       (ip & 0xfffe0000) != 0xc6120000 && ip >> 8 != 0xc63364 &&
++	       ip >> 8 != 0xcb0071;
++}
++
++static bool online43_options(const u8 *p, unsigned int len)
++{
++	while (len) {
++		unsigned int n;
++
++		if (!p[0])
++			return !memchr_inv(p, 0, len);
++		if (p[0] == 1) {
++			p++;
++			len--;
++			continue;
++		}
++		if (len < 2 || p[1] < 2 || p[1] > len)
++			return false;
++		n = p[1];
++		if ((p[0] == 2 && n != 4) || (p[0] == 3 && n != 3) ||
++		    (p[0] == 4 && n != 2) || (p[0] == 8 && n != 10) ||
++		    (p[0] == 5 && (n < 10 || (n - 2) % 8)))
++			return false;
++		p += n;
++		len -= n;
++	}
++	return true;
++}
++
++static enum online43_result
++online43_parse(const struct sk_buff *skb, unsigned int mtu, unsigned int conduit_mtu,
++	       struct online43_sample *s)
++{
++	u8 l2[ETH_HLEN + 4], opt[40];
++	struct iphdr ip;
++	struct ipv6hdr v6;
++	struct tcphdr tcp;
++	unsigned int head = skb_headroom(skb), l3, inner, th, len, plen, hlen;
++
++	if (skb->data_len > skb->len || !skb_frags_readable(skb) ||
++	    skb_has_frag_list(skb) || skb->len > 65535 + sizeof(l2) ||
++	    skb_shinfo(skb)->nr_frags > MAX_SKB_FRAGS || skb_pagelen(skb) != skb->len ||
++	    skb_copy_bits(skb, 0, l2, sizeof(l2)))
++		return O43_COPY;
++	/* tag_mtk.c: TPID mode, destination bitmap, TCI, EtherType. */
++	if (skb_vlan_tag_present(skb) || eth_type_vlan(skb->protocol) ||
++	    l2[12] == 1 || l2[12] == 2 ||
++	    eth_type_vlan(htons(get_unaligned_be16(l2 + 12))) ||
++	    eth_type_vlan(htons(get_unaligned_be16(l2 + 16))))
++		return O43_VLAN;
++	if (l2[12] || l2[13] != BIT(0) || l2[14] || l2[15] ||
++	    !is_valid_ether_addr(l2) || !is_valid_ether_addr(l2 + ETH_ALEN))
++		return O43_L2;
++	if (skb->protocol != htons(ETH_P_IP) || get_unaligned_be16(l2 + 16) != ETH_P_IP)
++		return O43_OTHER;
++	if (!skb_mac_header_was_set(skb) || skb->mac_header != head ||
++	    skb->network_header != head + sizeof(l2))
++		return O43_OFFSET;
++	l3 = skb_network_offset(skb);
++	if (skb_copy_bits(skb, l3, &ip, sizeof(ip)))
++		return O43_COPY;
++	if (ip.protocol != IPPROTO_IPV6)
++		return O43_OTHER;
++	len = ntohs(ip.tot_len);
++	if (ip.version != 4 || ip.ihl != 5 || !ip.ttl ||
++	    (ntohs(ip.frag_off) & ~IP_DF) || len != skb->len - l3 ||
++	    len < sizeof(ip) + sizeof(v6) + sizeof(tcp) || ip_fast_csum(&ip, 5))
++		return O43_IPV4;
++	if (ip.saddr == ip.daddr || !online43_public(ntohl(ip.saddr)) ||
++	    !online43_public(ntohl(ip.daddr)))
++		return O43_SCOPE;
++	s->wan41 = true;
++	inner = l3 + sizeof(ip);
++	if (skb_copy_bits(skb, inner, &v6, sizeof(v6)))
++		return O43_COPY;
++	plen = ntohs(v6.payload_len);
++	if (v6.version != 6 || !v6.hop_limit || v6.nexthdr != IPPROTO_TCP ||
++	    plen != len - sizeof(ip) - sizeof(v6))
++		return O43_IPV6;
++	if (v6.saddr.s6_addr32[0] != htonl(0x20010470) ||
++	    v6.daddr.s6_addr32[0] != htonl(0x26064700) ||
++	    v6.daddr.s6_addr32[1] || v6.daddr.s6_addr32[2] ||
++	    v6.daddr.s6_addr32[3] != htonl(0x68107b60))
++		return O43_SCOPE;
++	th = inner + sizeof(v6);
++	if (skb_copy_bits(skb, th, &tcp, sizeof(tcp)))
++		return O43_COPY;
++	if (tcp.source != htons(49061) || tcp.dest != htons(443))
++		return O43_SCOPE;
++	hlen = tcp.doff * 4;
++	if (hlen < sizeof(tcp) || hlen > plen || tcp.res1 ||
++	    (tcp.syn && (tcp.fin || tcp.rst)) || (tcp.fin && tcp.rst) ||
++	    (!tcp.ack && !tcp.syn && !tcp.rst))
++		return O43_TCP;
++	if (hlen > sizeof(tcp)) {
++		if (skb_copy_bits(skb, th + sizeof(tcp), opt, hlen - sizeof(tcp)))
++			return O43_COPY;
++		if (!online43_options(opt, hlen - sizeof(tcp)))
++			return O43_TCP;
++	}
++	s->tuple = true;
++	if (skb_is_gso(skb))
++		return O43_GSO;
++	if (!mtu || len > mtu || len > ETH_DATA_LEN || len + 4 > conduit_mtu)
++		return O43_MTU;
++	/* SIT keeps inner offsets even when it clears encapsulation. */
++	if (skb->inner_protocol_type != ENCAP_TYPE_IPPROTO ||
++	    skb->inner_ipproto != IPPROTO_IPV6 || !skb_transport_header_was_set(skb) ||
++	    skb->inner_network_header != head + inner ||
++	    skb->inner_transport_header != head + th || skb->transport_header != head + th)
++		return O43_OFFSET;
++	if (skb->ip_summed == CHECKSUM_PARTIAL) {
++		if (!skb->encapsulation || skb->csum_not_inet ||
++		    skb_checksum_start_offset(skb) != th ||
++		    skb->csum_offset != offsetof(struct tcphdr, check) ||
++		    skb_headlen(skb) < th + hlen)
++			return O43_OFFSET;
++		return O43_PARTIAL;
++	}
++	if (skb->ip_summed != CHECKSUM_NONE ||
++	    csum_ipv6_magic(&v6.saddr, &v6.daddr, plen, IPPROTO_TCP,
++			    skb_checksum(skb, th, plen, 0)))
++		return O43_CSUM;
++	s->df = !!ip.frag_off;
++	s->syn = tcp.syn;
++	s->fin = tcp.fin;
++	s->rst = tcp.rst;
++	s->data = plen > hlen;
++	return O43_OK;
++}
++
++/* Called under the observer lock. BOOTTIME includes suspend. */
++static bool online43_live(struct mtk_online43 *o, u64 now)
++{
++	if (o->until && now >= o->until)
++		WRITE_ONCE(o->until, 0);
++	return !!o->until;
++}
++
++static int online43_control(struct mtk_online43 *o, bool arm)
++{
++	u64 now;
++	int ret = 0;
++
++	spin_lock_bh(&o->lock);
++	now = ktime_get_boottime_ns();
++	if (!arm) {
++		WRITE_ONCE(o->until, 0);
++	} else if (online43_live(o, now)) {
++		ret = -EBUSY;
++	} else {
++		memset(&o->counts, 0, sizeof(o->counts));
++		o->epoch++;
++		WRITE_ONCE(o->until, now + 15ULL * NSEC_PER_SEC);
++	}
++	spin_unlock_bh(&o->lock);
++	return ret;
++}
++
++static void online43_count(struct online43_counts *c, const struct sk_buff *skb,
++			   const struct online43_sample *s, enum online43_result r)
++{
++	c->seen++;
++	c->wan41 += s->wan41;
++	if (s->tuple) {
++		u32 mask = (skb_is_nonlinear(skb) ? BIT(0) : 0) |
++			   (skb->encapsulation ? BIT(1) : 0) |
++			   (skb_is_gso(skb) ? BIT(2) : 0) |
++			   (skb->ip_summed == CHECKSUM_PARTIAL ? BIT(3) : 0);
++
++		c->tuple_any |= mask;
++		c->tuple_all = c->tuple ? c->tuple_all & mask : mask;
++		c->tuple++;
++	}
++	if (r != O43_OK) {
++		c->reject[r]++;
++		c->reject_mask |= BIT(r);
++		return;
++	}
++	c->candidate++;
++	c->bytes += skb->len;
++	c->nonlinear += skb_is_nonlinear(skb);
++	c->encap += skb->encapsulation;
++	c->df += s->df;
++	c->syn += s->syn;
++	c->fin += s->fin;
++	c->rst += s->rst;
++	c->data += s->data;
++}
++
++static enum online43_result
++online43_path(const struct net_device *dev, const struct sk_buff *skb,
++	      struct online43_sample *s)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	struct net_device *wan = dev_get_by_name_rcu(&init_net, "wan");
++	struct dsa_port *dp = dsa_port_from_netdev(wan);
++	const struct dsa_device_ops *ops;
++	struct dsa_port *cpu;
++
++	if (IS_ERR_OR_NULL(dp) || dp->index || !netif_running(wan) ||
++	    !netif_carrier_ok(wan) || netif_is_bridge_port(wan))
++		return O43_PATH;
++	cpu = READ_ONCE(dp->cpu_dp);
++	if (!cpu || cpu != READ_ONCE(dev->dsa_ptr) || cpu->ds != dp->ds ||
++	    cpu->conduit != dev || dp->cpu_port_in_lag)
++		return O43_PATH;
++	ops = READ_ONCE(cpu->tag_ops);
++	if (!ops || ops->proto != DSA_TAG_PROTO_MTK)
++		return O43_PATH;
++	return online43_parse(skb, READ_ONCE(wan->mtu), READ_ONCE(dev->mtu), s);
++#else
++	return O43_PATH;
++#endif
++}
++
++void mtk_online43_tx(struct mtk_eth *eth, const struct net_device *dev,
++		     const struct sk_buff *skb)
++{
++	struct mtk_online43 *o = &eth->online43;
++	struct online43_sample sample = {};
++	enum online43_result result;
++	u64 epoch;
++
++	if (dev != eth->netdev[0] || skb->dev != dev || dev_net(dev) != &init_net)
++		return;
++	spin_lock_bh(&o->lock);
++	if (!online43_live(o, ktime_get_boottime_ns())) {
++		spin_unlock_bh(&o->lock);
++		return;
++	}
++	epoch = o->epoch;
++	spin_unlock_bh(&o->lock);
++
++	rcu_read_lock();
++	result = online43_path(dev, skb, &sample);
++	rcu_read_unlock();
++
++	spin_lock_bh(&o->lock);
++	if (epoch == o->epoch && online43_live(o, ktime_get_boottime_ns()))
++		online43_count(&o->counts, skb, &sample, result);
++	spin_unlock_bh(&o->lock);
++}
++
++static bool online43_allowed(void)
++{
++	return capable(CAP_NET_ADMIN) && current->nsproxy &&
++	       current->nsproxy->net_ns == &init_net;
++}
++
++static int online43_show(struct seq_file *m, void *unused)
++{
++	static const char * const reason[] = {
++		"path", "vlan", "l2", "other", "ipv4", "ipv6", "tcp", "scope",
++		"offset", "gso", "mtu", "partial", "csum", "copy",
++	};
++	struct mtk_online43 *o = m->private;
++	struct online43_counts c;
++	unsigned int i;
++	bool active;
++
++	BUILD_BUG_ON(ARRAY_SIZE(reason) != O43_OK);
++	spin_lock_bh(&o->lock);
++	active = online43_live(o, ktime_get_boottime_ns());
++	c = o->counts;
++	spin_unlock_bh(&o->lock);
++	seq_printf(m, "active %u\nseen %llu\nwan41 %llu\ntuple %llu\ncandidate %llu\n",
++		   active, c.seen, c.wan41, c.tuple, c.candidate);
++	seq_printf(m, "bytes %llu\nnonlinear %llu\nencap %llu\ndf %llu\n",
++		   c.bytes, c.nonlinear, c.encap, c.df);
++	seq_printf(m, "syn %llu\nfin %llu\nrst %llu\ndata %llu\n",
++		   c.syn, c.fin, c.rst, c.data);
++	seq_printf(m, "tuple_any 0x%x\ntuple_all 0x%x\nreject_mask 0x%x\n",
++		   c.tuple_any, c.tuple_all, c.reject_mask);
++	for (i = 0; i < O43_OK; i++)
++		seq_printf(m, "reject_%s %llu\n", reason[i], c.reject[i]);
++	return 0;
++}
++
++static int online43_open(struct inode *inode, struct file *file)
++{
++	if (!online43_allowed())
++		return -EPERM;
++	return single_open(file, online43_show, inode->i_private);
++}
++
++static ssize_t online43_read(struct file *file, char __user *buf, size_t count,
++			     loff_t *pos)
++{
++	/* Also protect cached seq_file bytes after descriptor passing. */
++	if (!online43_allowed())
++		return -EPERM;
++	return seq_read(file, buf, count, pos);
++}
++
++static ssize_t online43_write(struct file *file, const char __user *buf,
++			      size_t count, loff_t *pos)
++{
++	struct seq_file *m = file->private_data;
++	char cmd[2];
++	int ret;
++
++	if (!online43_allowed())
++		return -EPERM;
++	if (*pos || count != sizeof(cmd))
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, sizeof(cmd)))
++		return -EFAULT;
++	if (cmd[1] != '\n' || (cmd[0] != '0' && cmd[0] != '1'))
++		return -EINVAL;
++	ret = online43_control(m->private, cmd[0] == '1');
++	if (ret)
++		return ret;
++	return count;
++}
++
++static const struct file_operations online43_fops = {
++	.owner = THIS_MODULE,
++	.open = online43_open,
++	.read = online43_read,
++	.write = online43_write,
++	.release = single_release,
++};
++
+ static void mtk_6rd_remove(void *dir)
+ {
+ 	debugfs_remove_recursive(dir);
+@@ -255,8 +597,12 @@
+ 	    ppe->eth->soc->ppe_num == 2 && ppe->eth->soc->hash_offset == 4 &&
+ 	    of_device_is_compatible(ppe->dev->of_node, "mediatek,mt7981-eth") &&
+ 	    ppe->eth->soc->foe_entry_size == MTK_FOE_ENTRY_V2_SIZE &&
+-	    of_machine_is_compatible("xiaomi,mi-router-ax3000t-ubootmod"))
++	    of_machine_is_compatible("xiaomi,mi-router-ax3000t-ubootmod")) {
+ 		debugfs_create_file("online42", 0400, root, ppe, &online42_fops);
++		spin_lock_init(&ppe->eth->online43.lock);
++		debugfs_create_file("online43_tx", 0600, root, &ppe->eth->online43,
++				    &online43_fops);
++	}
+ 	debugfs_create_file("entries", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_bind_fops);
+ 

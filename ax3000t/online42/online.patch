@@ -1,0 +1,108 @@
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+@@ -189,50 +189,51 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(mtk_ppe_debugfs_foe_bind);
+ 
+-/* One control point for both engines. The guard supplies expected endpoints,
+- * never an output port, FOE index, MAC address or a lease duration.
+- */
+-static ssize_t mtk_6rd_write(struct file *file, const char __user *buf,
+-			     size_t count, loff_t *pos)
++/* Sample only IB1. No MIB reads, counter resets or hardware writes. */
++struct online42_stats {
++	u32 state[4], changed, sp[2][2][16];
++};
++
++static void online42_count(struct online42_stats *s, u32 a, u32 b)
+ {
+-	char cmd[96];
+-	const char *p, *end;
+-	struct in6_addr client;
+-	__be32 local, peer;
+-	int ret;
++	u32 state = FIELD_GET(MTK_FOE_IB1_STATE, a);
++	u32 type = FIELD_GET(MTK_FOE_IB1_PACKET_TYPE_V2, a);
++	u32 sp = FIELD_GET(GENMASK(11, 8), a);
++
++	if (a != b) {
++		s->changed++;
++		return;
++	}
++	s->state[state]++;
++	if (state != MTK_FOE_STATE_BIND && state != MTK_FOE_STATE_UNBIND)
++		return;
++	if (type == MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T || type == MTK_PPE_PKT_TYPE_IPV6_6RD)
++		s->sp[state == MTK_FOE_STATE_BIND][type == MTK_PPE_PKT_TYPE_IPV6_6RD][sp]++;
++}
++
++static int online42_show(struct seq_file *m, void *unused)
++{
++	struct mtk_ppe *ppe = m->private;
++	struct online42_stats s = {};
++	unsigned int i;
+ 
+ 	if (!capable(CAP_NET_ADMIN) || current->nsproxy->net_ns != &init_net)
+ 		return -EPERM;
+-	if (count < sizeof("tx-3s ") || count >= sizeof(cmd))
+-		return -EINVAL;
+-	if (copy_from_user(cmd, buf, count))
+-		return -EFAULT;
+-	cmd[count] = 0;
+-	if (memcmp(cmd, "tx-3s ", 6) || cmd[count - 1] != '\n' ||
+-	    memchr(cmd, 0, count))
+-		return -EINVAL;
+-	p = cmd + 6;
+-	if (!in6_pton(p, -1, client.s6_addr, ' ', &end) || *end != ' ' ||
+-	    client.s6_addr32[0] != htonl(0x20010470))
+-		return -EINVAL;
+-	p = end + 1;
+-	if (!in4_pton(p, -1, (u8 *)&local, ' ', &end) || *end != ' ')
+-		return -EINVAL;
+-	p = end + 1;
+-	if (!in4_pton(p, -1, (u8 *)&peer, '\n', &end) || end != cmd + count - 1 ||
+-	    !local || !peer || local == peer)
+-		return -EINVAL;
+-	ret = mtk_ppe_6rd_trial(file->private_data, &client, local, peer);
+-	if (ret)
+-		return ret;
+-	return count;
++	for (i = 0; i < MTK_PPE_ENTRIES; i++) {
++		u32 *word = ppe->foe_table + i * MTK_FOE_ENTRY_V2_SIZE;
++		u32 a = READ_ONCE(*word);
++
++		online42_count(&s, a, READ_ONCE(*word));
++	}
++	seq_printf(m, "invalid %u unb %u bnd %u fin %u changing %u\n",
++		   s.state[0], s.state[1], s.state[2], s.state[3], s.changed);
++	seq_puts(m, "sp unb5 unb6rd bnd5 bnd6rd\n");
++	for (i = 0; i < 16; i++)
++		seq_printf(m, "%u %u %u %u %u\n", i, s.sp[0][0][i], s.sp[0][1][i],
++			   s.sp[1][0][i], s.sp[1][1][i]);
++	return 0;
+ }
+-
+-static const struct file_operations mtk_6rd_fops = {
+-	.owner = THIS_MODULE,
+-	.open = simple_open,
+-	.write = mtk_6rd_write,
+-};
++DEFINE_SHOW_ATTRIBUTE(online42);
+ 
+ static void mtk_6rd_remove(void *dir)
+ {
+@@ -250,12 +251,12 @@
+ 		return -ENODEV;
+ 	if (devm_add_action_or_reset(ppe->dev, mtk_6rd_remove, root))
+ 		return -ENOMEM;
+-	if (!index && ppe->eth->soc->version == 2 &&
++	if (index == 1 && ppe->eth->soc->version == 2 &&
+ 	    ppe->eth->soc->ppe_num == 2 && ppe->eth->soc->hash_offset == 4 &&
+ 	    of_device_is_compatible(ppe->dev->of_node, "mediatek,mt7981-eth") &&
+ 	    ppe->eth->soc->foe_entry_size == MTK_FOE_ENTRY_V2_SIZE &&
+ 	    of_machine_is_compatible("xiaomi,mi-router-ax3000t-ubootmod"))
+-		debugfs_create_file("6rd_trial", 0200, root, ppe, &mtk_6rd_fops);
++		debugfs_create_file("online42", 0400, root, ppe, &online42_fops);
+ 	debugfs_create_file("entries", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_bind_fops);
+ 
