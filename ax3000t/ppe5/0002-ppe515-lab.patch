@@ -1,0 +1,1490 @@
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.h b/drivers/net/ethernet/mediatek/mtk_ppe.h
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -410,10 +410,13 @@
+ int mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_flow_entry *entry);
+ void mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry);
+ struct seq_file;
++void ppe515_status(struct seq_file *m);
++void ppe515_reset(struct mtk_eth *eth);
++void ppe515_tc_change(struct mtk_ppe *ppe, struct mtk_flow_entry *entry, bool destroy);
+ int ppe53_command(struct mtk_ppe *ppe, const char *buf, size_t count);
+ void ppe53_status(struct seq_file *m);
+ void ppe55_sysfs_init(struct mtk_eth *eth);
+-int mtk_ppe_6rd_sample(struct mtk_ppe *ppe);
++int mtk_ppe_6rd_sample(struct mtk_ppe *ppe, bool shadow);
+ int mtk_ppe_debugfs_init(struct mtk_ppe *ppe, int index);
+ void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+ 			     int *idle);
+diff --git a/drivers/net/ethernet/mediatek/mtk_wed.h b/drivers/net/ethernet/mediatek/mtk_wed.h
+--- a/drivers/net/ethernet/mediatek/mtk_wed.h
++++ b/drivers/net/ethernet/mediatek/mtk_wed.h
+@@ -30,6 +30,11 @@
+ 	dma_addr_t txd_phy;
+ };
+ 
++/* Observations only. No station identity or forwarding state. */
++struct ppe511_counts {
++	u64 malformed, disconnect, connect, port_secure, non_basic;
++};
++
+ struct mtk_wed_hw {
+ 	const struct mtk_wed_soc_data *soc;
+ 	struct device_node *node;
+@@ -51,6 +56,8 @@
+ 	char dirname[5];
+ 	int irq;
+ 	int index;
++	spinlock_t ppe511_lock;
++	struct ppe511_counts ppe511;
+ };
+ 
+ struct mtk_wdma_info {
+diff --git a/drivers/net/ethernet/mediatek/ppe53_engine.h b/drivers/net/ethernet/mediatek/ppe53_engine.h
+--- a/drivers/net/ethernet/mediatek/ppe53_engine.h
++++ b/drivers/net/ethernet/mediatek/ppe53_engine.h
+@@ -12,6 +12,8 @@
+ struct ppe57_diag {
+ 	const char *reason, *detail;
+ 	const char *bucket;
++	const char *neigh_revoke;
++	u32 neigh_filtered;
+ 	u32 ib1, slot, engine, state, retired;
+ 	bool tc_owner;
+ };
+diff --git a/drivers/net/ethernet/mediatek/ppe53_events.h b/drivers/net/ethernet/mediatek/ppe53_events.h
+--- a/drivers/net/ethernet/mediatek/ppe53_events.h
++++ b/drivers/net/ethernet/mediatek/ppe53_events.h
+@@ -8,5 +8,8 @@
+ bool ppe53_events_ready(void);
+ u64 ppe53_events_seq(void);
+ void ppe53_invalidate(int reason);
++void ppe53_events_advance(void);
++struct neighbour;
++void ppe59_neigh_update(const struct neighbour *n);
+ 
+ #endif
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4715,6 +4715,7 @@
+ 
+ 	rtnl_lock();
+ 	set_bit(MTK_RESETTING, &eth->state);
++	ppe515_reset(eth);
+ 
+ 	mtk_hw_dump(eth);
+ 
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.c b/drivers/net/ethernet/mediatek/mtk_ppe.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -31,6 +31,7 @@
+ #include <net/ipv6.h>
+ 
+ #include "mtk_eth_soc.h"
++#include <linux/nf_ingress_diag.h>
+ #include "ppe53_engine.h"
+ #include "mtk_ppe.h"
+ #include "mtk_ppe_regs.h"
+@@ -1172,7 +1173,10 @@
+ 	return hit->ib1 != 0 || ppe57_miss(hit, "empty");
+ }
+ 
+-static bool mtk_6rd_pair(struct mtk_eth *eth, struct mtk_6rd_probe *p, int wed)
++#include "ppe515_shadow.inc"
++
++static bool mtk_6rd_pair(struct mtk_eth *eth, struct mtk_6rd_probe *p, int wed,
++			 struct ppe515_domain *domain)
+ {
+ 	struct mtk_foe_entry tx = {}, rx = {};
+ 	struct mtk_6rd_hit first[2], last[2];
+@@ -1209,12 +1213,15 @@
+ 	       mtk_6rd_lookup(eth, &rx, 0, PSE_GDM1_PORT, &last[1]) &&
+ 	       first[0].slot == last[0].slot && first[0].ib1 == last[0].ib1 &&
+ 	       first[1].slot == last[1].slot && first[1].ib1 == last[1].ib1 &&
++	       (!domain || (ppe515_domain_add(eth, domain, &tx, last[0].slot) &&
++			    ppe515_domain_add(eth, domain, &rx, last[1].slot))) &&
+ 	       !test_bit(MTK_RESETTING, &eth->state) && mtk_6rd_established(p->ct, f);
+ }
+ 
+ static void mtk_6rd_disable(struct mtk_ppe *ppe)
+ {
+ 	spin_lock_bh(&ppe_lock);
++	ppe515_reset_locked(ppe->eth);
+ 	ppe53_cancel_locked(ppe->eth, -ESHUTDOWN);
+ 	ppe->lab_ready = false;
+ 	spin_unlock_bh(&ppe_lock);
+@@ -1273,16 +1280,25 @@
+ 	return err;
+ }
+ 
+-int mtk_ppe_6rd_sample(struct mtk_ppe *ppe)
++int mtk_ppe_6rd_sample(struct mtk_ppe *ppe, bool shadow)
+ {
+ 	struct mtk_6rd_probe probe = {};
+ 	int ret = -EBUSY, wed;
++	u64 ticket = 0, epoch = 0;
+ 
+ 	/* The common parent device serializes samples and excludes unbind. */
+ 	if (!device_trylock(ppe->dev))
+ 		return -EBUSY;
+ 	if (!device_is_bound(ppe->dev) || ppe != ppe->eth->ppe[0] || !ppe->eth->ppe[1])
+ 		goto out;
++	if (shadow) {
++		epoch = nf_ingress_diag_epoch();
++		if (!epoch)
++			goto out;
++		spin_lock_bh(&ppe_lock);
++		ticket = ppe515.serial;
++		spin_unlock_bh(&ppe_lock);
++	}
+ 	mtk_6rd_flow(&probe);
+ 	spin_lock_init(&probe.lock);
+ 	init_completion(&probe.seen);
+@@ -1297,6 +1313,10 @@
+ 		goto put;
+ 	if (!ret || probe.conflict) {
+ 		atomic64_inc(&ppe->pair_miss);
++		if (shadow) {
++			ret = -ENODATA;
++			goto put;
++		}
+ 		goto done;
+ 	}
+ 	if (!rtnl_trylock()) {
+@@ -1304,10 +1324,20 @@
+ 		goto put;
+ 	}
+ 	wed = mtk_6rd_path(ppe->eth, &probe);
++	if (shadow) {
++		ret = wed < 0 ? wed : ppe515_reserve(ppe->eth, &probe, wed, &ticket, epoch);
++		rtnl_unlock();
++		if (!ret) {
++			schedule_timeout_interruptible(msecs_to_jiffies(100));
++			ret = ppe515_finish(ppe->eth, ticket,
++					    signal_pending(current) ? -EINTR : 0);
++		}
++		goto put;
++	}
+ 	spin_lock_bh(&ppe_lock);
+ 	if (wed < 0)
+ 		atomic64_inc(&ppe->pair_path);
+-	else if (mtk_6rd_pair(ppe->eth, &probe, wed))
++	else if (mtk_6rd_pair(ppe->eth, &probe, wed, NULL))
+ 		atomic64_inc(&ppe->pair_candidate);
+ 	else
+ 		atomic64_inc(&ppe->pair_reject);
+@@ -1389,6 +1419,7 @@
+ 	if (!flow_info)
+ 		return;
+ 
++	ppe515_bind_locked(ppe, hash);
+ 	flow_info->type = MTK_FLOW_TYPE_L2_SUBFLOW;
+ 	flow_info->hash = hash;
+ 	hlist_add_head(&flow_info->list,
+@@ -1446,6 +1477,7 @@
+ 			continue;
+ 		}
+ 
++		ppe515_bind_locked(ppe, hash);
+ 		entry->hash = hash;
+ 		__mtk_foe_entry_commit(ppe, &entry->data, hash, false);
+ 		found = true;
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+@@ -585,6 +585,7 @@
+ 	seq_printf(m, "miss %lld\npath_reject %lld\npair_reject %lld\ncandidate %lld\n",
+ 		   atomic64_read(&ppe->pair_miss), atomic64_read(&ppe->pair_path),
+ 		   atomic64_read(&ppe->pair_reject), atomic64_read(&ppe->pair_candidate));
++	ppe515_status(m);
+ 	return 0;
+ }
+ 
+@@ -608,9 +609,10 @@
+ 		return -EINVAL;
+ 	if (copy_from_user(cmd, buf, sizeof(cmd)))
+ 		return -EFAULT;
+-	if (cmd[0] != '1' || cmd[1] != '\n')
++	/* 's' requests only a transient software reservation. */
++	if ((cmd[0] != '1' && cmd[0] != 's') || cmd[1] != '\n')
+ 		return -EINVAL;
+-	ret = mtk_ppe_6rd_sample(m->private);
++	ret = mtk_ppe_6rd_sample(m->private, cmd[0] == 's');
+ 	if (ret)
+ 		return ret;
+ 	return count;
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -498,6 +498,7 @@
+ 	entry->wed_index = wed_index;
+ 	entry->ppe_index = ppe_index;
+ 
++	ppe515_tc_change(eth->ppe[entry->ppe_index], entry, false);
+ 	err = mtk_foe_entry_commit(eth->ppe[entry->ppe_index], entry);
+ 	if (err < 0)
+ 		goto free;
+@@ -528,6 +529,7 @@
+ 	if (!entry)
+ 		return -ENOENT;
+ 
++	ppe515_tc_change(eth->ppe[entry->ppe_index], entry, true);
+ 	mtk_foe_entry_clear(eth->ppe[entry->ppe_index], entry);
+ 	rhashtable_remove_fast(&eth->flow_table, &entry->node,
+ 			       mtk_flow_ht_params);
+diff --git a/drivers/net/ethernet/mediatek/mtk_wed.c b/drivers/net/ethernet/mediatek/mtk_wed.c
+--- a/drivers/net/ethernet/mediatek/mtk_wed.c
++++ b/drivers/net/ethernet/mediatek/mtk_wed.c
+@@ -58,6 +58,7 @@
+ static void ppe53_wed_down(struct mtk_wed_device *dev)
+ {
+ 	WRITE_ONCE(ppe53_wed_ready[dev->hw->index], false);
++	ppe515_reset(dev->hw->eth);
+ 	ppe53_engine_revoke(dev->hw->eth, -ESHUTDOWN);
+ }
+ 
+@@ -1771,6 +1772,9 @@
+ 	int i;
+ 
+ 	ppe53_wed_down(dev);
++	spin_lock_bh(&dev->hw->ppe511_lock);
++	dev->hw->ppe511 = (struct ppe511_counts){};
++	spin_unlock_bh(&dev->hw->ppe511_lock);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->tx_ring); i++) {
+ 		if (!dev->tx_ring[i].desc)
+@@ -2962,6 +2966,7 @@
+ 		break;
+ 	}
+ 
++	spin_lock_init(&hw->ppe511_lock);
+ 	mtk_wed_hw_add_debugfs(hw);
+ 
+ 	hw_list[index] = hw;
+@@ -2982,6 +2987,7 @@
+ {
+ 	int i;
+ 
++	ppe515_reset(NULL);
+ 	ppe53_engine_revoke(NULL, -ESHUTDOWN);
+ 	rcu_assign_pointer(mtk_soc_wed_ops, NULL);
+ 
+diff --git a/drivers/net/ethernet/mediatek/mtk_wed_debugfs.c b/drivers/net/ethernet/mediatek/mtk_wed_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_wed_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_wed_debugfs.c
+@@ -611,6 +611,22 @@
+ DEFINE_DEBUGFS_ATTRIBUTE(fops_regval, mtk_wed_reg_get, mtk_wed_reg_set,
+              "0x%08llx\n");
+ 
++static int ppe511_sta_rec_show(struct seq_file *s, void *unused)
++{
++	struct mtk_wed_hw *hw = s->private;
++	struct ppe511_counts c;
++
++	spin_lock_bh(&hw->ppe511_lock);
++	c = hw->ppe511;
++	spin_unlock_bh(&hw->ppe511_lock);
++
++	seq_printf(s, "total=%llu malformed=%llu disconnect=%llu connect=%llu port_secure=%llu non_basic=%llu\n",
++		   c.malformed + c.disconnect + c.connect + c.port_secure + c.non_basic,
++		   c.malformed, c.disconnect, c.connect, c.port_secure, c.non_basic);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe511_sta_rec);
++
+ void mtk_wed_hw_add_debugfs(struct mtk_wed_hw *hw)
+ {
+ 	struct dentry *dir;
+@@ -619,6 +635,8 @@
+ 	dir = debugfs_create_dir(hw->dirname, NULL);
+ 
+ 	hw->debugfs_dir = dir;
++	debugfs_create_file("ppe511_sta_rec", 0400, dir, hw,
++			    &ppe511_sta_rec_fops);
+ 	debugfs_create_u32("regidx", 0600, dir, &hw->debugfs_reg);
+ 	debugfs_create_file_unsafe("regval", 0600, dir, hw, &fops_regval);
+ 	debugfs_create_file_unsafe("txinfo", 0400, dir, hw, &wed_txinfo_fops);
+diff --git a/drivers/net/ethernet/mediatek/mtk_wed_mcu.c b/drivers/net/ethernet/mediatek/mtk_wed_mcu.c
+--- a/drivers/net/ethernet/mediatek/mtk_wed_mcu.c
++++ b/drivers/net/ethernet/mediatek/mtk_wed_mcu.c
+@@ -230,16 +230,135 @@
+ 	return ret;
+ }
+ 
++/* mt76 39c960c3: sta_req_hdr, then counted inclusive-length TLVs.
++ * Inspect only framing and BASIC.conn_state. Bound the work independently
++ * of the input length and publish only after checking the whole record.
++ */
++enum ppe511_kind {
++	PPE511_DISCONNECT = 0,
++	PPE511_CONNECT = 1,
++	PPE511_PORT_SECURE = 2,
++	PPE511_NON_BASIC,
++	PPE511_MALFORMED,
++};
++
++/* WTBL contains an 8-byte wtbl_req_hdr and its own TLV count.
++ * Nested tags are in a different namespace. Never recurse into values.
++ */
++static bool ppe511_wtbl_valid(const u8 *p, int len)
++{
++	u16 n;
++
++	if (len < 8)
++		return false;
++	n = get_unaligned_le16(p + 2);
++	if (!n || n > 64)
++		return false;
++	p += 8;
++	len -= 8;
++	while (n--) {
++		u16 size;
++
++		if (len < 4)
++			return false;
++		size = get_unaligned_le16(p + 2);
++		if (size < 4 || size > len)
++			return false;
++		p += size;
++		len -= size;
++	}
++	return !len;
++}
++
++static enum ppe511_kind ppe511_parse(const u8 *p, int len)
++{
++	enum ppe511_kind kind = PPE511_NON_BASIC;
++	const u8 *start;
++	u16 n;
++
++	if (!p || len < 8 || len > 4096 || p[4] != 1)
++		return PPE511_MALFORMED;
++	n = get_unaligned_le16(p + 2);
++	if (!n || n > 64)
++		return PPE511_MALFORMED;
++	p += 8;
++	start = p;
++	len -= 8;
++	while (n--) {
++		u16 tag, size;
++
++		if (len < 4)
++			return PPE511_MALFORMED;
++		tag = get_unaligned_le16(p);
++		size = get_unaligned_le16(p + 2);
++		if (size < 4 || size > len)
++			return PPE511_MALFORMED;
++		switch (tag) {
++		case 0: /* STA_REC_BASIC */
++			if (kind != PPE511_NON_BASIC || size != 20 ||
++			    p[8] > PPE511_PORT_SECURE)
++				return PPE511_MALFORMED;
++			kind = p[8];
++			break;
++		case 6: /* STA_REC_BA */
++			if (size != 12)
++				return PPE511_MALFORMED;
++			break;
++		case 13: /* STA_REC_WTBL */
++			if (!ppe511_wtbl_valid(p + 4, size - 4))
++				return PPE511_MALFORMED;
++			break;
++		case 17: /* STA_REC_KEY_V2 */
++			/* mt76 reserves all 80 bytes but shortens only the
++			 * declared length. Accept that singleton shape only;
++			 * never walk the unused reservation as more TLVs.
++			 */
++			if (p != start || n || len != 80 ||
++			    (size != 8 && size != 44 && size != 80))
++				return PPE511_MALFORMED;
++			return PPE511_NON_BASIC;
++		}
++		p += size;
++		len -= size;
++	}
++	return len ? PPE511_MALFORMED : kind;
++}
++
++static void ppe511_observe(struct mtk_wed_hw *hw, const void *data, int len)
++{
++	enum ppe511_kind kind = ppe511_parse(data, len);
++
++	spin_lock_bh(&hw->ppe511_lock);
++	switch (kind) {
++	case PPE511_DISCONNECT:
++		hw->ppe511.disconnect++;
++		break;
++	case PPE511_CONNECT:
++		hw->ppe511.connect++;
++		break;
++	case PPE511_PORT_SECURE:
++		hw->ppe511.port_secure++;
++		break;
++	case PPE511_NON_BASIC:
++		hw->ppe511.non_basic++;
++		break;
++	case PPE511_MALFORMED:
++		hw->ppe511.malformed++;
++		break;
++	}
++	spin_unlock_bh(&hw->ppe511_lock);
++}
++
+ int mtk_wed_mcu_msg_update(struct mtk_wed_device *dev, int id, void *data,
+ 			   int len)
+ {
+ 	struct mtk_wed_wo *wo = dev->hw->wed_wo;
+ 
+-	/* mt7915 sends disconnect here before the WLAN STA_REC command.
+-	 * Revoke on any such record, without parsing private mt76 TLVs.
+-	 */
+-	if (id == WED_WO_STA_REC)
++	/* Revoke unconditionally before diagnostics, even for malformed input. */
++	if (id == WED_WO_STA_REC) {
+ 		ppe53_invalidate(-ENOLINK);
++		ppe511_observe(dev->hw, data, len);
++	}
+ 
+ 	if (!mtk_wed_get_rx_capa(dev))
+ 		return 0;
+diff --git a/drivers/net/ethernet/mediatek/ppe53_events.c b/drivers/net/ethernet/mediatek/ppe53_events.c
+--- a/drivers/net/ethernet/mediatek/ppe53_events.c
++++ b/drivers/net/ethernet/mediatek/ppe53_events.c
+@@ -25,6 +25,12 @@
+ 	return atomic64_read_acquire(&event_seq);
+ }
+ 
++/* Fully ordered: invalidate outstanding snapshots before withdrawal. */
++void ppe53_events_advance(void)
++{
++	atomic64_inc_return(&event_seq);
++}
++
+ /* May hold RTNL, bridge, neighbour table or WED locks. Never re-enter
+  * networking or the WED flow API here, including from the engine callback.
+  */
+@@ -33,8 +39,7 @@
+ 	if (!ppe53_events_ready())
+ 		return;
+ 
+-	/* Fully ordered: invalidate outstanding snapshots before taking ppe_lock. */
+-	atomic64_inc_return(&event_seq);
++	ppe53_events_advance();
+ 	ppe53_engine_revoke(NULL, reason);
+ }
+ 
+@@ -70,7 +75,8 @@
+ {
+ 	switch (event) {
+ 	case NETEVENT_NEIGH_UPDATE:
+-		ppe53_invalidate(-EHOSTUNREACH);
++		if (ppe53_events_ready())
++			ppe59_neigh_update(ptr);
+ 		break;
+ 	case NETEVENT_REDIRECT:
+ 	case NETEVENT_IPV4_MPATH_HASH_UPDATE:
+diff --git a/drivers/net/ethernet/mediatek/glue.inc b/drivers/net/ethernet/mediatek/glue.inc
+--- a/drivers/net/ethernet/mediatek/glue.inc
++++ b/drivers/net/ethernet/mediatek/glue.inc
+@@ -157,6 +157,8 @@
+ 		   ppe57_serial, ppe57_errno, ppe57_last.reason, ppe57_last.detail);
+ 	seq_printf(m, "retired_alias_reads %u\nbucket %s\n", ppe57_last.retired,
+ 		   ppe57_last.bucket ?: "none");
++	seq_printf(m, "neigh_filtered %u\nneigh_revoke %s\n", ppe57_last.neigh_filtered,
++		   ppe57_last.neigh_revoke ?: "none");
+ 	if (ppe57_last.bucket)
+ 		seq_printf(m, "ppe %u\nslot %05x\nib1 %08x\nstate %u\ntc_owner %u\n",
+ 			   ppe57_last.engine, ppe57_last.slot, ppe57_last.ib1,
+diff --git a/drivers/net/ethernet/mediatek/ppe511_ingress.inc b/drivers/net/ethernet/mediatek/ppe511_ingress.inc
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/ppe511_ingress.inc
+@@ -0,0 +1,165 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Snapshot only; never used by the admission or forwarding paths. */
++#include <linux/nf_ingress_diag.h>
++#include <net/netfilter/nf_flow_table.h>
++
++enum ppe511_class {
++	PPE511_LOOPBACK, PPE511_SIT, PPE511_BRIDGE, PPE511_VLAN,
++	PPE511_DSA_BRPORT, PPE511_DSA_PORT, PPE511_CONDUIT,
++	PPE511_WIFI_BRPORT, PPE511_WIFI, PPE511_BRPORT, PPE511_ETHER,
++	PPE511_OTHER, PPE511_CLASSES,
++};
++
++static const char * const ppe511_names[PPE511_CLASSES] = {
++	[PPE511_LOOPBACK] = "loopback", [PPE511_SIT] = "sit",
++	[PPE511_BRIDGE] = "bridge", [PPE511_VLAN] = "vlan",
++	[PPE511_DSA_BRPORT] = "dsa_brport", [PPE511_DSA_PORT] = "dsa_port",
++	[PPE511_CONDUIT] = "dsa_conduit", [PPE511_WIFI_BRPORT] = "wifi_brport",
++	[PPE511_WIFI] = "wifi", [PPE511_BRPORT] = "bridge_port",
++	[PPE511_ETHER] = "ether", [PPE511_OTHER] = "other",
++};
++
++struct ppe511_counts {
++	u64 devices, slots, flow4, flow6, nft_chain, unknown, inet_module, dummy;
++};
++
++struct ppe511_snapshot {
++	nf_hookfn *ip, *ip6;
++	struct ppe511_counts rows[PPE511_CLASSES];
++};
++
++static enum ppe511_class ppe511_device(const struct net_device *dev)
++{
++	bool port = netif_is_bridge_port(dev);
++
++	if (dev->flags & IFF_LOOPBACK)
++		return PPE511_LOOPBACK;
++	if (dev->type == ARPHRD_SIT)
++		return PPE511_SIT;
++	if (netif_is_bridge_master(dev))
++		return PPE511_BRIDGE;
++	if (is_vlan_dev(dev))
++		return PPE511_VLAN;
++	if (dsa_user_dev_check(dev))
++		return port ? PPE511_DSA_BRPORT : PPE511_DSA_PORT;
++	if (netdev_uses_dsa(dev))
++		return PPE511_CONDUIT;
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	if (dev->ieee80211_ptr)
++		return port ? PPE511_WIFI_BRPORT : PPE511_WIFI;
++#endif
++	if (port)
++		return PPE511_BRPORT;
++	return dev->type == ARPHRD_ETHER ? PPE511_ETHER : PPE511_OTHER;
++}
++
++/* The mixed inet callback is static. Module provenance is a hint, NOT
++ * positive function identity. Do not cast an arbitrary hook's priv.
++ */
++static bool ppe511_inet_module(nf_hookfn *fn)
++{
++	struct module *mod;
++	bool match;
++
++	preempt_disable();
++	mod = __module_text_address((unsigned long)fn);
++	match = mod && !strcmp(module_name(mod), "nf_flow_table_inet");
++	preempt_enable();
++	return match;
++}
++
++static void ppe511_count(const struct net_device *dev,
++			 const struct nf_hook_entries *entries,
++			 const struct nf_hook_ops *dummy, void *data)
++{
++	struct ppe511_snapshot *s = data;
++	struct ppe511_counts *row = &s->rows[ppe511_device(dev)];
++	struct nf_hook_ops **ops = nf_hook_entries_get_hook_ops(entries);
++	unsigned int i;
++
++	row->devices++;
++	row->slots += entries->num_hook_entries;
++	for (i = 0; i < entries->num_hook_entries; i++) {
++		const struct nf_hook_ops *op = ops[i];
++		nf_hookfn *fn = entries->hooks[i].hook;
++
++		if (op == dummy) {
++			row->dummy++;
++			continue;
++		}
++		if (!op || !fn || op->dev != dev || op->hook != fn) {
++			row->unknown++;
++			continue;
++		}
++		if (op->hook_ops_type == NF_HOOK_OP_NF_TABLES) {
++			row->nft_chain++;
++			continue;
++		}
++		if (op->pf == NFPROTO_NETDEV && op->hooknum == NF_NETDEV_INGRESS &&
++		    op->hook_ops_type == NF_HOOK_OP_UNDEFINED) {
++			if (fn == s->ip) {
++				row->flow4++;
++				continue;
++			}
++			if (fn == s->ip6) {
++				row->flow6++;
++				continue;
++			}
++			if (ppe511_inet_module(fn))
++				row->inet_module++;
++		}
++		row->unknown++;
++	}
++}
++
++static int ppe511_emit(char *buf, int at, const struct ppe511_counts *c)
++{
++	return sysfs_emit_at(buf, at, " devices=%llu slots=%llu flow4=%llu flow6=%llu"
++			     " nft_chain=%llu unknown=%llu inet_module=%llu dummy=%llu\n",
++			     c->devices, c->slots, c->flow4, c->flow6, c->nft_chain,
++			     c->unknown, c->inet_module, c->dummy);
++}
++
++static ssize_t ingress_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct ppe511_snapshot s = {};
++	struct ppe511_counts total = {};
++	int i, err, n;
++
++	if (!ppe55_permitted())
++		return -EPERM;
++	/* No module request. Pin only existing exported callbacks, if present. */
++	s.ip = symbol_get(nf_flow_offload_ip_hook);
++	s.ip6 = symbol_get(nf_flow_offload_ipv6_hook);
++	err = nf_ingress_diag_trywalk(ppe511_count, &s);
++	if (s.ip6)
++		symbol_put(nf_flow_offload_ipv6_hook);
++	if (s.ip)
++		symbol_put(nf_flow_offload_ip_hook);
++	if (err)
++		return err;
++	for (i = 0; i < PPE511_CLASSES; i++) {
++		const struct ppe511_counts *c = &s.rows[i];
++
++		total.devices += c->devices;
++		total.slots += c->slots;
++		total.flow4 += c->flow4;
++		total.flow6 += c->flow6;
++		total.nft_chain += c->nft_chain;
++		total.unknown += c->unknown;
++		total.inet_module += c->inet_module;
++		total.dummy += c->dummy;
++	}
++	/* Fixed vocabulary; even 20 digits per counter fit a 4K sysfs page. */
++	BUILD_BUG_ON((PPE511_CLASSES + 1) * 288 >= PAGE_SIZE);
++	n = sysfs_emit(buf, "blocked=%u", !!total.devices);
++	n += ppe511_emit(buf, n, &total);
++	for (i = 0; i < PPE511_CLASSES; i++) {
++		if (!s.rows[i].devices)
++			continue;
++		n += sysfs_emit_at(buf, n, "class=%s", ppe511_names[i]);
++		n += ppe511_emit(buf, n, &s.rows[i]);
++	}
++	return n;
++}
++static DEVICE_ATTR_ADMIN_RO(ingress);
+diff --git a/drivers/net/ethernet/mediatek/ppe514_stock.inc b/drivers/net/ethernet/mediatek/ppe514_stock.inc
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/ppe514_stock.inc
+@@ -0,0 +1,110 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Callback inventory only. No decisions or pointers shared with admission. */
++#define PPE514_MAX_SLOTS 16
++
++struct ppe514_scan {
++	nf_hookfn *ip, *ip6;
++	unsigned int slots, v4, v6, other;
++	bool sit, invalid;
++};
++
++static void ppe514_visit(const struct net_device *dev,
++			 const struct nf_hook_entries *entries,
++			 const struct nf_hook_ops *dummy, void *data)
++{
++	struct ppe514_scan *s = data;
++	struct nf_hook_ops **ops;
++	unsigned int i;
++
++	if (s->invalid)
++		return;
++	if (!entries->num_hook_entries ||
++	    entries->num_hook_entries > PPE514_MAX_SLOTS - s->slots ||
++	    dev->ifindex <= 0 || dev->reg_state != NETREG_REGISTERED ||
++	    dev_net(dev) != &init_net) {
++		s->invalid = true;
++		return;
++	}
++	s->slots += entries->num_hook_entries;
++	if (dev->type == ARPHRD_SIT)
++		s->sit = true;
++	ops = nf_hook_entries_get_hook_ops(entries);
++	for (i = 0; i < entries->num_hook_entries; i++) {
++		const struct nf_hook_entry *entry = &entries->hooks[i];
++		const struct nf_hook_ops *op = ops[i];
++
++		/* priv is opaque, even for an exact match. Don't follow it. */
++		if (!op || op == dummy || !entry->hook || op->hook != entry->hook ||
++		    op->dev != dev || op->priv != entry->priv) {
++			s->invalid = true;
++			return;
++		}
++		if (op->pf != NFPROTO_NETDEV || op->hooknum != NF_NETDEV_INGRESS ||
++		    op->hook_ops_type != NF_HOOK_OP_UNDEFINED || !op->priv) {
++			s->other++;
++			continue;
++		}
++		if (entry->hook == s->ip)
++			s->v4++;
++		else if (entry->hook == s->ip6)
++			s->v6++;
++		else
++			s->other++; /* Includes the static inet dispatcher. */
++	}
++}
++
++static ssize_t ingress_stock_show(struct device *dev, struct device_attribute *attr,
++				  char *buf)
++{
++	struct ppe514_scan s = {};
++	const char *kind;
++	u64 before, after;
++	int err = -EAGAIN;
++
++	if (!ppe55_permitted())
++		return -EPERM;
++	/* Pin only existing exports. No autoload or nf_tables dependency. */
++	s.ip = symbol_get(nf_flow_offload_ip_hook);
++	s.ip6 = symbol_get(nf_flow_offload_ipv6_hook);
++	if (rtnl_trylock()) {
++		err = nf_ingress_diag_version(&before);
++		if (!err)
++			err = nf_ingress_diag_walk(ppe514_visit, &s);
++		if (!err)
++			err = nf_ingress_diag_version(&after);
++		rtnl_unlock();
++	}
++	if (s.ip6)
++		symbol_put(nf_flow_offload_ipv6_hook);
++	if (s.ip)
++		symbol_put(nf_flow_offload_ip_hook);
++	if (err || before != after || s.invalid) {
++		nf_ingress_diag_cancel();
++		if (err)
++			return err;
++		if (before != after)
++			return -ESTALE;
++	}
++
++	if (s.invalid) {
++		kind = "invalid_or_limit";
++		s.v4 = s.v6 = s.other = 0; /* Never present partial counts. */
++		s.sit = false;
++	} else if (!s.slots)
++		kind = "empty";
++	else if (s.v4 == s.slots)
++		kind = "ip_only";
++	else if (s.v6 == s.slots)
++		kind = "ip6_only";
++	else if (s.other == s.slots)
++		kind = "other";
++	else
++		kind = "mixed";
++
++	/* No ownership, ruleset or offload proof. Writers may already have run. */
++	return sysfs_emit(buf, "kind=%s ip=%u ip6=%u other=%u sit=%u generation=%llu "
++			  "policy=unknown flags=unknown owner=unknown "
++			  "snapshot_only=1 authorize=0 override=0\n",
++			  kind, s.v4, s.v6, s.other, s.sit, after);
++}
++static DEVICE_ATTR_ADMIN_RO(ingress_stock);
+diff --git a/drivers/net/ethernet/mediatek/ppe515_shadow.inc b/drivers/net/ethernet/mediatek/ppe515_shadow.inc
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/ppe515_shadow.inc
+@@ -0,0 +1,228 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* One diagnostic receipt (MT7981).  No FOE writes, timers or borrowed CT
++ * pointers. The sampling thread holds the parent device until finish().
++ * A single owner covers both directions on both engines, including aliases;
++ * no partial grants or independently transferable bucket tags exist.
++ */
++struct ppe515_domain {
++	u16 base[4];
++	u8 count;
++};
++
++static struct {
++	struct mtk_eth *eth;
++	struct ppe515_domain domain;
++	u64 serial, live, withdrawn;
++	int reason;
++} ppe515;
++
++static bool mtk_6rd_pair(struct mtk_eth *eth, struct mtk_6rd_probe *p, int wed,
++			 struct ppe515_domain *domain);
++
++static bool ppe515_contains(const struct ppe515_domain *d, u32 hash)
++{
++	int i;
++
++	for (i = 0; i < d->count; i++)
++		if (d->base[i] == (hash & ~3U))
++			return true;
++	return false;
++}
++
++/* Primary UNB identities, siblings and software owners were checked twice
++ * by mtk_6rd_lookup() under this same lock. Reject even retired residue on
++ * alternate buckets: a false negative here only costs a diagnostic sample.
++ */
++static bool ppe515_domain_add(struct mtk_eth *eth, struct ppe515_domain *d,
++			       struct mtk_foe_entry *key, u16 slot)
++{
++	u32 base = slot & ~3U;
++	int i, k;
++
++	lockdep_assert_held(&ppe_lock);
++	if (ppe515_contains(d, base))
++		return false;
++	d->base[d->count++] = base;
++	key->ipv6.ports = 0xa5a5a500 | IPPROTO_TCP;
++	base = mtk_ppe_hash_entry(eth, key);
++	if (base > MTK_PPE_ENTRIES - 4 || (base & 3))
++		return false;
++	/* A duplicate alias is fine, an alias of a primary is not. */
++	for (i = 0; i < 2; i++) {
++		struct mtk_ppe *ppe = eth->ppe[i];
++
++		if (atomic_read(&ppe->l2_flows.nelems) ||
++		    !hlist_empty(&ppe->foe_flow[base / 4]))
++			return false;
++		for (k = 0; k < 4; k++) {
++			struct mtk_foe_entry *hw = mtk_foe_get_entry(ppe, base + k);
++
++			if (READ_ONCE(hw->ib1))
++				return false;
++			dma_rmb();
++			if (READ_ONCE(hw->ib1))
++				return false;
++		}
++	}
++	if (!ppe515_contains(d, base))
++		d->base[d->count++] = base;
++	return true;
++}
++
++static void ppe515_drop_locked(struct mtk_eth *eth, int reason)
++{
++	lockdep_assert_held(&ppe_lock);
++	if (!ppe515.live || (eth && eth != ppe515.eth))
++		return;
++	ppe515.eth = NULL;
++	ppe515.domain = (struct ppe515_domain){};
++	ppe515.reason = reason;
++	ppe515.withdrawn = ppe515.live;
++	ppe515.live = 0;
++}
++
++static void ppe515_reset_locked(struct mtk_eth *eth)
++{
++	lockdep_assert_held(&ppe_lock);
++	/* Invalidate even a not-yet-published probe across stop/start. */
++	if (ppe515.serial != ~0ULL)
++		ppe515.serial++;
++	ppe515_drop_locked(eth, -ESHUTDOWN);
++}
++
++void ppe515_reset(struct mtk_eth *eth)
++{
++	spin_lock_bh(&ppe_lock);
++	ppe515_reset_locked(eth);
++	spin_unlock_bh(&ppe_lock);
++}
++
++/* Called under mtk_flow_offload_mutex before any TC owner mutation.
++ * No publication can slip into the gap before list/table mutation. Hash the
++ * actual classifier key: an unbound entry has hash == 0xffff. A bridge
++ * may spawn subflows in arbitrary buckets and cannot be scoped.
++ */
++void ppe515_tc_change(struct mtk_ppe *ppe, struct mtk_flow_entry *entry, bool destroy)
++{
++	struct mtk_eth *eth = ppe->eth;
++	int type;
++
++	spin_lock_bh(&ppe_lock);
++	if (!ppe515.live || eth != ppe515.eth)
++		goto out;
++	type = mtk_get_ib1_pkt_type(eth, entry->data.ib1);
++	if ((type != MTK_PPE_PKT_TYPE_IPV4_HNAPT &&
++	     type != MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T &&
++	     type != MTK_PPE_PKT_TYPE_IPV6_ROUTE_3T) ||
++	    ppe515_contains(&ppe515.domain, mtk_ppe_hash_entry(eth, &entry->data)) ||
++	    (destroy && entry->hash < MTK_PPE_ENTRIES &&
++	     ppe515_contains(&ppe515.domain, entry->hash)))
++		ppe515_drop_locked(eth, -EADDRINUSE);
++out:
++	spin_unlock_bh(&ppe_lock);
++}
++
++/* Defensive check at the actual lazy bind point, never suppress TC. */
++static void ppe515_bind_locked(struct mtk_ppe *ppe, u16 hash)
++{
++	lockdep_assert_held(&ppe_lock);
++	if (ppe515.live && ppe515.eth == ppe->eth &&
++	    ppe515_contains(&ppe515.domain, hash))
++		ppe515_drop_locked(ppe->eth, -EADDRINUSE);
++}
++
++/* Private observation only. No FOE write or network callback from here.
++ * Order: RTNL -> TC trylock -> nf_lease_lock -> ppe_lock.
++ */
++struct ppe515_request {
++	struct mtk_eth *eth;
++	struct mtk_6rd_probe *probe;
++	u64 *ticket;
++	int wed, result;
++};
++
++static void ppe515_ingress_revoke(void)
++{
++	spin_lock_bh(&ppe_lock);
++	ppe515_drop_locked(NULL, -ESTALE);
++	spin_unlock_bh(&ppe_lock);
++}
++
++static int __init ppe515_listen(void)
++{
++	return nf_ingress_diag_register_revoke(ppe515_ingress_revoke);
++}
++late_initcall(ppe515_listen);
++
++static void ppe515_record(void *data)
++{
++	struct ppe515_request *req = data;
++	struct mtk_eth *eth = req->eth;
++	struct mtk_6rd_probe *p = req->probe;
++	struct ppe515_domain domain = {};
++
++	spin_lock_bh(&ppe_lock);
++	if (ppe515.live || !ppe53_engine_interlock())
++		goto out;
++	req->result = -ESTALE;
++	if (*req->ticket != ppe515.serial || ppe515.serial == ~0ULL ||
++	    eth->soc->offload_version != 2 || !p->local || !p->peer ||
++	    p->local == p->peer || p->flow.flowi6_proto != IPPROTO_TCP ||
++	    !mtk_6rd_pair(eth, p, req->wed, &domain))
++		goto out;
++	ppe515.eth = eth;
++	ppe515.domain = domain;
++	*req->ticket = ppe515.live = ++ppe515.serial;
++	req->result = 0;
++out:
++	spin_unlock_bh(&ppe_lock);
++}
++
++static int ppe515_reserve(struct mtk_eth *eth, struct mtk_6rd_probe *p,
++			  int wed, u64 *ticket, u64 epoch)
++{
++	struct ppe515_request req = {
++		.eth = eth, .probe = p, .wed = wed, .ticket = ticket, .result = -EBUSY,
++	};
++	int err = -EBUSY;
++
++	ASSERT_RTNL();
++	if (!ppe53_tc_trylock())
++		return err;
++	if (!ppe53_engine_busy() && ppe53_engine_interlock())
++		err = nf_ingress_diag_commit(epoch, ppe515_record, &req);
++	ppe53_tc_unlock();
++	return err ?: req.result;
++}
++
++static int ppe515_finish(struct mtk_eth *eth, u64 ticket, int reason)
++{
++	int err = -ESTALE;
++
++	spin_lock_bh(&ppe_lock);
++	if (ticket && ppe515.live == ticket && eth == ppe515.eth) {
++		ppe515_drop_locked(eth, reason);
++		err = reason;
++	} else if (ticket && ppe515.withdrawn == ticket) {
++		err = ppe515.reason;
++	}
++	spin_unlock_bh(&ppe_lock);
++	return err;
++}
++
++void ppe515_status(struct seq_file *m)
++{
++	u64 live, withdrawn;
++	unsigned int buckets;
++	int reason;
++
++	spin_lock_bh(&ppe_lock);
++	live = ppe515.live;
++	withdrawn = ppe515.withdrawn;
++	buckets = ppe515.domain.count;
++	reason = ppe515.reason;
++	spin_unlock_bh(&ppe_lock);
++	seq_printf(m, "shadow_live %llu\nshadow_buckets_per_ppe %u\n"
++		   "shadow_withdrawn %llu\nshadow_last_reason %d\n",
++		   live, buckets, withdrawn, reason);
++}
+\ В конце файла нет новой строки
+diff --git a/drivers/net/ethernet/mediatek/ppe53_engine.inc b/drivers/net/ethernet/mediatek/ppe53_engine.inc
+--- a/drivers/net/ethernet/mediatek/ppe53_engine.inc
++++ b/drivers/net/ethernet/mediatek/ppe53_engine.inc
+@@ -18,6 +18,9 @@
+ 	unsigned long deadline;
+ 	int gen4, gen6, result;
+ 	unsigned int published;
++	/* Value snapshot from the revalidated underlay. No neighbour pointers. */
++	__be32 gateway;
++	int wan;
+ };
+ 
+ /* Single reservation, protected by ppe_lock. Never reuse the stack object
+@@ -367,11 +370,66 @@
+ 	if (dirty)
+ 		ppe57_fail(l, "withdraw_failed", "quarantine");
+ 	else if (reason)
+-		ppe57_fail(l, "revoked", "cancel");
++		ppe57_fail(l, "revoked", l->in->diag && l->in->diag->neigh_revoke ?
++			   l->in->diag->neigh_revoke : "cancel");
+ 	l->result = dirty ? -EUCLEAN : reason;
+ 	ppe53_owner = NULL;
+ }
+ 
++/* Only a fully published pair has a usable scope. The pinned input's
++ * LAN and source are the exact nd_tbl lookup verified by ppe53_collect().
++ * The notifier pins n; its table, device and primary key are immutable.
++ */
++static const char *ppe59_neigh_reason(const struct ppe53_lease *l,
++				      const struct neighbour *n)
++{
++	int idx;
++
++	lockdep_assert_held(&ppe_lock);
++	if (!l || l->published != PPE53_COUNT || ppe53_quarantine)
++		return "unscoped";
++	if (!n || !n->dev || dev_net(n->dev) != &init_net ||
++	    !l->gateway || l->wan <= 0 || l->in->lan <= 0)
++		return "unknown";
++	idx = READ_ONCE(n->dev->ifindex);
++	if (idx <= 0)
++		return "unknown";
++	if (n->tbl == &arp_tbl && n->tbl->family == AF_INET &&
++	    n->tbl->key_len == sizeof(l->gateway))
++		return idx == l->wan && !memcmp(n->primary_key, &l->gateway,
++						 sizeof(l->gateway)) ? "arp_gateway" : NULL;
++	if (n->tbl == &nd_tbl && n->tbl->family == AF_INET6 &&
++	    n->tbl->key_len == sizeof(l->in->flow.saddr))
++		return idx == l->in->lan && !memcmp(n->primary_key, &l->in->flow.saddr,
++						     sizeof(l->in->flow.saddr)) ? "ndp_client" : NULL;
++	return "unknown";
++}
++
++void ppe59_neigh_update(const struct neighbour *n)
++{
++	const char *why;
++
++	/* Never wait behind a publisher with a still-valid generation. */
++	if (!spin_trylock_bh(&ppe_lock)) {
++		ppe53_events_advance();
++		spin_lock_bh(&ppe_lock);
++		why = "contended";
++	} else {
++		why = ppe59_neigh_reason(ppe53_owner, n);
++		if (!why) {
++			if (ppe53_owner->in->diag)
++				ppe53_owner->in->diag->neigh_filtered++;
++			goto unlock;
++		}
++		ppe53_events_advance();
++	}
++	if (ppe53_owner && ppe53_owner->in->diag)
++		ppe53_owner->in->diag->neigh_revoke = why;
++	ppe53_cancel_locked(NULL, -EHOSTUNREACH);
++unlock:
++	spin_unlock_bh(&ppe_lock);
++}
++
+ void ppe53_engine_revoke(struct mtk_eth *eth, int reason)
+ {
+ 	spin_lock_bh(&ppe_lock);
+@@ -497,6 +555,8 @@
+ 	if (err)
+ 		ppe57_fail(&l, err == -ESTALE ? "route_changed" : "path_failed", "pre_publish");
+ 	if (!err) {
++		l.gateway = route.gateway;
++		l.wan = route.wan;
+ 		err = ppe53_publish(&l);
+ 		if (err)
+ 			ppe57_fail(&l, "publish_failed", "deadline_or_signal");
+diff --git a/drivers/net/ethernet/mediatek/ppe55_sysfs.inc b/drivers/net/ethernet/mediatek/ppe55_sysfs.inc
+--- a/drivers/net/ethernet/mediatek/ppe55_sysfs.inc
++++ b/drivers/net/ethernet/mediatek/ppe55_sysfs.inc
+@@ -107,6 +107,9 @@
+ 	return n;
+ }
+ 
++#include "ppe511_ingress.inc"
++#include "ppe514_stock.inc"
++
+ static DEVICE_ATTR_ADMIN_RO(last_probe);
+ static DEVICE_ATTR_ADMIN_RW(enable);
+ static DEVICE_ATTR_ADMIN_RO(status);
+@@ -118,6 +121,8 @@
+ static struct attribute *ppe55_attrs[] = {
+ 	&dev_attr_enable.attr,
+ 	&dev_attr_last_probe.attr,
++	&dev_attr_ingress.attr,
++	&dev_attr_ingress_stock.attr,
+ 	&dev_attr_status.attr,
+ 	&dev_attr_last_error.attr,
+ 	&dev_attr_active_flows.attr,
+diff --git a/include/linux/nf_ingress_diag.h b/include/linux/nf_ingress_diag.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/nf_ingress_diag.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_NF_INGRESS_DIAG_H
++#define _LINUX_NF_INGRESS_DIAG_H
++
++#include <linux/types.h>
++
++struct net_device;
++struct nf_hook_entries;
++struct nf_hook_ops;
++
++/* Built-in readers only. RTNL held by caller; visit under nf_hook_mutex.
++ * Do not sleep, keep pointers, invoke hooks or dereference private data.
++ */
++typedef void nf_ingress_diag_fn(const struct net_device *dev,
++			       const struct nf_hook_entries *entries,
++			       const struct nf_hook_ops *dummy, void *data);
++void nf_ingress_diag_cancel(void);
++int nf_ingress_diag_trywalk(nf_ingress_diag_fn *visit, void *data);
++int nf_ingress_diag_walk(nf_ingress_diag_fn *visit, void *data);
++
++/* Built-in readers: nonzero, saturating ingress topology generation. */
++int nf_ingress_diag_version(u64 *version);
++
++/* Built-in only: one permanent init_net shadow listener. Register before
++ * sampling epoch (zero = unavailable); commit checks it and publishes under
++ * the same lock as revoke. Both callbacks are synchronous, BH disabled:
++ * private RAM only, no sleep, reentry, hardware, RTNL or hook mutex.
++ * This covers hook writers, NOT nft policy changes or offload admission.
++ */
++int nf_ingress_diag_register_revoke(void (*revoke)(void));
++u64 nf_ingress_diag_epoch(void);
++int nf_ingress_diag_commit(u64 epoch, void (*publish)(void *), void *data);
++
++#endif
+diff --git a/net/netfilter/core.c b/net/netfilter/core.c
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -8,6 +8,7 @@
+  */
+ #include <linux/kernel.h>
+ #include <linux/netfilter.h>
++#include <linux/nf_ingress_diag.h>
+ #include <net/protocol.h>
+ #include <linux/init.h>
+ #include <linux/skbuff.h>
+@@ -360,12 +361,27 @@
+ 	return false;
+ }
+ 
++#ifdef CONFIG_NETFILTER_INGRESS
++/* Under nf_hook_mutex. Account for in-place tombstones too; saturation is
++ * terminal for versioned readers, never a reusable generation.
++ */
++static u64 nf_ingress_generation = 1;
++
++static void nf_ingress_changed(struct net *net, const struct nf_hook_ops *op, int pf)
++{
++	if (net == &init_net && nf_ingress_hook(op, pf) && nf_ingress_generation != U64_MAX)
++		nf_ingress_generation++;
++}
++#endif
++
+ static inline bool __maybe_unused nf_egress_hook(const struct nf_hook_ops *reg,
+ 						 int pf)
+ {
+ 	return pf == NFPROTO_NETDEV && reg->hooknum == NF_NETDEV_EGRESS;
+ }
+ 
++#include "nf_ingress_lease.inc"
++
+ static void nf_static_key_inc(const struct nf_hook_ops *reg, int pf)
+ {
+ #ifdef CONFIG_JUMP_LABEL
+@@ -399,6 +415,7 @@
+ static int __nf_register_net_hook(struct net *net, int pf,
+ 				  const struct nf_hook_ops *reg)
+ {
++	bool fence __free(nf_lease) = nf_lease_begin(net, reg, 1);
+ 	struct nf_hook_entries *p, *new_hooks;
+ 	struct nf_hook_entries __rcu **pp;
+ 	int err;
+@@ -440,6 +457,9 @@
+ 	if (!IS_ERR(new_hooks)) {
+ 		hooks_validate(new_hooks);
+ 		rcu_assign_pointer(*pp, new_hooks);
++#ifdef CONFIG_NETFILTER_INGRESS
++		nf_ingress_changed(net, reg, pf);
++#endif
+ 	}
+ 
+ 	mutex_unlock(&nf_hook_mutex);
+@@ -491,6 +511,7 @@
+ static void __nf_unregister_net_hook(struct net *net, int pf,
+ 				     const struct nf_hook_ops *reg)
+ {
++	bool fence __free(nf_lease) = nf_lease_begin(net, reg, 1);
+ 	struct nf_hook_entries __rcu **pp;
+ 	struct nf_hook_entries *p;
+ 
+@@ -508,6 +529,7 @@
+ 
+ 	if (nf_remove_net_hook(p, reg)) {
+ #ifdef CONFIG_NETFILTER_INGRESS
++		nf_ingress_changed(net, reg, pf);
+ 		if (nf_ingress_hook(reg, pf))
+ 			net_dec_ingress_queue();
+ #endif
+@@ -590,26 +612,26 @@
+ int nf_register_net_hooks(struct net *net, const struct nf_hook_ops *reg,
+ 			  unsigned int n)
+ {
++	bool fence __free(nf_lease) = nf_lease_begin(net, reg, n);
+ 	unsigned int i;
+ 	int err = 0;
+ 
+ 	for (i = 0; i < n; i++) {
+ 		err = nf_register_net_hook(net, &reg[i]);
+-		if (err)
+-			goto err;
++		if (err) {
++			if (i > 0)
++				nf_unregister_net_hooks(net, reg, i);
++			break;
++		}
+ 	}
+ 	return err;
+-
+-err:
+-	if (i > 0)
+-		nf_unregister_net_hooks(net, reg, i);
+-	return err;
+ }
+ EXPORT_SYMBOL(nf_register_net_hooks);
+ 
+ void nf_unregister_net_hooks(struct net *net, const struct nf_hook_ops *reg,
+ 			     unsigned int hookcount)
+ {
++	bool fence __free(nf_lease) = nf_lease_begin(net, reg, hookcount);
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < hookcount; i++)
+@@ -838,3 +860,51 @@
+ err:
+ 	return ret;
+ }
++
++#ifdef CONFIG_NETFILTER_INGRESS
++int nf_ingress_diag_version(u64 *version)
++{
++	ASSERT_RTNL();
++	if (!mutex_trylock(&nf_hook_mutex))
++		return -EAGAIN;
++	*version = nf_ingress_generation;
++	mutex_unlock(&nf_hook_mutex);
++	return *version == U64_MAX ? -EOVERFLOW : 0;
++}
++
++/* Observation only. RTNL alone does not serialize netfilter writers;
++ * deletion can even replace an entry in place without shrinking the blob.
++ */
++int nf_ingress_diag_walk(nf_ingress_diag_fn *visit, void *data)
++{
++	const struct nf_hook_entries *entries;
++	struct net_device *dev;
++	u64 serial;
++
++	ASSERT_RTNL();
++	serial = nf_lease_prepare();
++	if (!mutex_trylock(&nf_hook_mutex))
++		return -EAGAIN;
++	for_each_netdev(&init_net, dev) {
++		entries = nf_entry_dereference(dev->nf_hooks_ingress);
++		if (entries)
++			visit(dev, entries, &dummy_ops, data);
++	}
++	nf_lease_finish(serial);
++	mutex_unlock(&nf_hook_mutex);
++	return 0;
++}
++
++int nf_ingress_diag_trywalk(nf_ingress_diag_fn *visit, void *data)
++{
++	int err;
++
++	if (!rtnl_trylock()) {
++		nf_ingress_diag_cancel();
++		return -EAGAIN;
++	}
++	err = nf_ingress_diag_walk(visit, data);
++	rtnl_unlock();
++	return err;
++}
++#endif
+diff --git a/net/netfilter/nf_ingress_lease.inc b/net/netfilter/nf_ingress_lease.inc
+new file mode 100644
+--- /dev/null
++++ b/net/netfilter/nf_ingress_lease.inc
+@@ -0,0 +1,157 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Private receipt for a complete diagnostic walk of init_net, NOT a permit.
++ * No hook pointers or async users. All use (including retirement) is confined to
++ * this leaf lock: taking it drains every user. Never wait for nf_hook_mutex,
++ * RTNL or work here. Lock order: RTNL -> try(hook) -> lease;
++ * writers drop lease before taking the hook mutex.
++ */
++static DEFINE_SPINLOCK(nf_lease_lock);
++static struct {
++	u64 serial, live, withdrawn;
++	unsigned int pending;
++	u64 epoch;
++	void (*revoke)(void);
++} nf_lease = { .epoch = 1 };
++
++#ifdef CONFIG_NETFILTER_INGRESS
++int nf_ingress_diag_register_revoke(void (*revoke)(void))
++{
++	int err = 0;
++
++	if (!revoke)
++		return -EINVAL;
++	spin_lock_bh(&nf_lease_lock);
++	if (nf_lease.revoke)
++		err = -EBUSY;
++	else
++		nf_lease.revoke = revoke;
++	spin_unlock_bh(&nf_lease_lock);
++	return err;
++}
++
++/* Unlike the walk receipt, this epoch survives diagnostic reads. Unlike
++ * topology generation it also covers failed and not-yet-visible writers.
++ */
++static u64 nf_shadow_epoch_locked(void)
++{
++	lockdep_assert_held(&nf_lease_lock);
++	if (!nf_lease.revoke || nf_lease.pending || nf_lease.epoch == U64_MAX)
++		return 0;
++	return nf_lease.epoch;
++}
++
++u64 nf_ingress_diag_epoch(void)
++{
++	u64 epoch;
++
++	spin_lock_bh(&nf_lease_lock);
++	epoch = nf_shadow_epoch_locked();
++	spin_unlock_bh(&nf_lease_lock);
++	return epoch;
++}
++
++int nf_ingress_diag_commit(u64 epoch, void (*publish)(void *), void *data)
++{
++	int err = -ESTALE;
++
++	if (!publish)
++		return -EINVAL;
++	spin_lock_bh(&nf_lease_lock);
++	if (epoch && epoch == nf_shadow_epoch_locked()) {
++		publish(data);
++		err = 0;
++	}
++	spin_unlock_bh(&nf_lease_lock);
++	return err;
++}
++#endif
++
++static u64 nf_lease_revoke_locked(void)
++{
++	lockdep_assert_held(&nf_lease_lock);
++	if (nf_lease.live) {
++		WRITE_ONCE(nf_lease.withdrawn, nf_lease.live);
++		WRITE_ONCE(nf_lease.live, 0);
++	}
++	if (nf_lease.serial != U64_MAX)
++		nf_lease.serial++;
++	return nf_lease.serial;
++}
++
++/* Start BEFORE validation and mutex acquisition, even on failed reloads.
++ * A pending writer forbids renewal while queued or rolling back. Saturation
++ * is terminal for the diagnostic lease and never alters netfilter results.
++ */
++static bool nf_lease_begin(struct net *net, const struct nf_hook_ops *ops,
++			   unsigned int count)
++{
++	unsigned int i;
++	bool counted;
++
++	if (!IS_ENABLED(CONFIG_NETFILTER_INGRESS) || net != &init_net)
++		return false;
++	for (i = 0; i < count; i++) {
++		if (!nf_ingress_hook(&ops[i], ops[i].pf))
++			continue;
++		spin_lock_bh(&nf_lease_lock);
++		nf_lease_revoke_locked();
++		counted = nf_lease.pending != UINT_MAX;
++		if (counted) {
++			nf_lease.pending++;
++			if (nf_lease.epoch != U64_MAX)
++				nf_lease.epoch++;
++		} else {
++			nf_lease.serial = U64_MAX;
++			nf_lease.epoch = U64_MAX;
++		}
++		/* Independent of live: an earlier read may have retired it. */
++		if (nf_lease.revoke)
++			nf_lease.revoke();
++		spin_unlock_bh(&nf_lease_lock);
++		/* Order retirement even before the in-place WRITE_ONCE. */
++		smp_wmb();
++		return counted;
++	}
++	return false;
++}
++
++static void nf_lease_end(void)
++{
++	spin_lock_bh(&nf_lease_lock);
++	nf_lease.pending--;
++	spin_unlock_bh(&nf_lease_lock);
++}
++
++DEFINE_FREE(nf_lease, bool, if (_T) nf_lease_end())
++
++#ifdef CONFIG_NETFILTER_INGRESS
++/* Contended, stale or incomplete diagnostic read; not a hook writer. */
++void nf_ingress_diag_cancel(void)
++{
++	spin_lock_bh(&nf_lease_lock);
++	nf_lease_revoke_locked();
++	spin_unlock_bh(&nf_lease_lock);
++}
++
++static u64 nf_lease_prepare(void)
++{
++	u64 serial;
++
++	spin_lock_bh(&nf_lease_lock);
++	serial = nf_lease_revoke_locked();
++	if (nf_lease.pending || serial == U64_MAX)
++		serial = 0;
++	spin_unlock_bh(&nf_lease_lock);
++	return serial;
++}
++
++static void nf_lease_finish(u64 serial)
++{
++	lockdep_assert_held(&nf_hook_mutex);
++	spin_lock_bh(&nf_lease_lock);
++	if (serial && serial == nf_lease.serial && !nf_lease.pending &&
++	    serial > nf_lease.withdrawn && !nf_lease.live)
++		WRITE_ONCE(nf_lease.live, serial);
++	spin_unlock_bh(&nf_lease_lock);
++}
++#endif
+\ В конце файла нет новой строки
