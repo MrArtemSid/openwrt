@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+import os, sys, tempfile, subprocess, runpy
+from collections import Counter
+from pathlib import Path
+if not __debug__: raise SystemExit('assertions required')
+here = Path(__file__).resolve().parent
+ctl = here / "ctl"
+k = (Path(sys.argv[1]) if len(sys.argv)>1 else here/'linux-6.12.112').resolve()
+script = ctl/'extract.py'
+sys.argv=[str(script),str(k)]
+ctx=runpy.run_path(str(script))
+fn,c,off,src,parts=[ctx[n] for n in ('fn','c','off','src','parts')]
+host=(ctl/'host.c').read_text().split('#include "../tests/neigh.inc"')[0]
+parts.insert(0,'struct mtk_eth; void ppe515_reset(struct mtk_eth *);')
+parts=[part.replace('#include "ppe515_shadow.inc"','') for part in parts]
+nf=(k/'net/netfilter/nf_ingress_lease.inc').read_text().split('DEFINE_FREE(')[0]
+core=(k/'net/netfilter/core.c').read_text()
+parts.insert(-1,(here/'nfshim.h').read_text() + fn(core,'nf_ingress_hook') + nf + '\n#include "spin.inc"')
+parts.insert(-1,(src/'ppe515_shadow.inc').read_text().split('void ppe515_status(')[0])
+parts.append(fn(c,'mtk_6rd_pair'))
+# Execute the actual TC dispatch, classifier parser and owner insertion/removal.
+# External tables, route devices, skb and kernel locks are host boundaries.
+chunk=ctx['chunk']
+host=host.replace('bool ppe53_tc_trylock(void) {return !busy && ++tc==1;}','').replace('void ppe53_tc_unlock(void) {assert(!hw_lock && --tc==0);}','')
+host=host.replace('#define rhashtable_remove_fast(...) abort()', '#define rhashtable_remove_fast(t,...) do {assert(ppe_lock && !(--(t)->nelems));}while(0)')
+tc=[chunk(c,'static int\nmtk_flow_entry_match_len','static void\n__mtk_foe_entry_clear'),
+    fn(c,'mtk_foe_entry_set_ipv4_tuple'),chunk(off,'struct mtk_flow_data {','static const struct rhashtable_params'),
+    chunk(off,'static int\nmtk_flow_set_ipv4_addr','static int\nmtk_flow_get_wdma_info'),
+    chunk(off,'static int\nmtk_flow_mangle_ports','static int\nmtk_flow_get_dsa_port'),
+    fn(c,'mtk_foe_entry_commit'),fn(c,'mtk_foe_entry_clear'),
+    chunk(off,'static int\nmtk_flow_offload_replace','static DEFINE_MUTEX(mtk_flow_offload_mutex);'),
+    fn(off,'ppe53_tc_trylock'),fn(off,'ppe53_tc_unlock'),fn(off,'mtk_flow_offload_cmd')]
+host=host.replace('static int ppe_lock;', 'static _Thread_local int ppe_lock;')
+host=host.replace('#include "driver.inc"', r'''#include <pthread.h>
+static pthread_mutex_t host_spin=PTHREAD_MUTEX_INITIALIZER;
+#undef spin_lock_bh
+#undef spin_unlock_bh
+#undef spin_trylock_bh
+#define spin_lock_bh(p) do {assert(!*(p) && !pthread_mutex_lock(&host_spin)); ++*(p);}while(0)
+#define spin_trylock_bh(p) (!pthread_mutex_trylock(&host_spin) && ++*(p)==1)
+#define spin_unlock_bh(p) do {assert(--*(p)==0 && !pthread_mutex_unlock(&host_spin));}while(0)
+#include "driver.inc"''')
+with tempfile.TemporaryDirectory() as t:
+    w=Path(t)
+    (w/'spin.inc').write_text('#pragma pop_macro("spin_unlock_bh")\n#pragma pop_macro("spin_lock_bh")\n')
+    (w/'layout.inc').write_text(ctx['layout'])
+    (w/'tc.inc').write_text('\n'.join(tc))
+    (w/'sample.inc').write_text(fn(c,'mtk_ppe_6rd_sample'))
+    (w/'driver.inc').write_text('\n'.join(parts))
+    (w/'fixture.inc').write_text(host)
+    env=dict(os.environ,TMPDIR=t,LC_ALL='C',UBSAN_OPTIONS='halt_on_error=1',ASAN_OPTIONS='halt_on_error=1:detect_leaks=1')
+    reports=[]
+    for cc in ['gcc','clang']:
+        exe=w/cc
+        flags=[cc,'-std=gnu11','-O2','-Wall','-Wextra','-Werror','-Wno-sign-compare','-Wno-unused-parameter','-Wno-unused-function','-fno-strict-aliasing','-fno-omit-frame-pointer','-no-pie','-fsanitize=address,undefined','-fno-sanitize-recover=all','-pthread','-I',w]
+        for extra,total,label in [([],43,'real interlock, no writes'),
+                                  (['-DHOST_FAULTS'],86,'userspace-only injected boundary, private RAM')]:
+            subprocess.run([*flags,*extra,ctl/'host.c','-o',exe],cwd=w,env=env,check=True)
+            reg=subprocess.run([exe],cwd=w,env=env,stdout=subprocess.PIPE,text=True,check=True).stdout
+            *rows,summary=reg.splitlines()
+            assert summary==f'TOTAL {total} PASS {label}', summary
+            assert len(rows)==total and all(row.startswith('PASS ') for row in rows)
+            print(cc,summary,flush=True)
+            if extra:
+                # Check the emitted tests/neigh.inc cases, including repeated variants.
+                neighbours=Counter(row[5:].split(' path=')[0] for row in rows
+                                   if int(row.split(' mode=')[1].split()[0])>=36)
+                assert neighbours==Counter([
+                    'ARP gateway','NDP client','unrelated ARP','unrelated NDP',
+                    'right key wrong device','right key wrong device',
+                    'SIT peer is not ARP gateway','server is not NDP client',
+                    'unknown scope before publish','busy lock','HE NDP unrelated then client',
+                    'new WAN gateway','redirect remains global','pre-owner event blocks stale admission',
+                ] + ['ambiguous neighbour']*8), neighbours
+                print(cc,f'PASS tests/neigh.inc cases={sum(neighbours.values())}',flush=True)
+        subprocess.run([*flags,here/'test.c','-o',exe],cwd=w,env=env,check=True)
+        out=subprocess.run([exe],cwd=w,env=env,stdout=subprocess.PIPE,text=True,check=True).stdout
+        assert out.endswith('PASS interlock=closed FOE-writes=0 hardware=NOT_TESTED\n')
+        print(cc,out,flush=True)
+        reports.append(out)
+    assert reports[0]==reports[1]
