@@ -1,0 +1,2959 @@
+Subject: [PATCH] mediatek: track paired SIT leases and distinguish retired aliases
+
+Optional AX3000T lab only. Not a production WAN patch.
+
+diff --git a/drivers/net/ethernet/mediatek/adapter.h b/drivers/net/ethernet/mediatek/adapter.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/adapter.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Optional engine adapter. The caller owns ctx and its pinned probe. */
++#ifndef _PPE53_PATH_ADAPTER_H
++#define _PPE53_PATH_ADAPTER_H
++#ifdef __KERNEL__
++#include "ppe53_engine.h"
++#endif
++struct ppe53_path_ctx {
++	struct ppe53_input input;
++	const struct mtk_6rd_probe *probe;
++	struct ppe53_path_guard guard;
++	struct ppe53_path saved;
++	bool captured, failed;
++};
++
++static int ppe53_path_resolve(struct mtk_eth *eth, const struct ppe53_input *in,
++			      struct ppe53_route *route)
++{
++	struct ppe53_path_ctx *ctx = container_of(in, struct ppe53_path_ctx, input);
++	const struct mtk_6rd_probe *p = ctx->probe;
++	struct ppe53_path *s = &ctx->saved;
++	int err = -ESTALE;
++
++	memset(route, 0, sizeof(*route));
++	if (ctx->failed || !p || !in->tx || !in->rx || in->conflict ||
++	    in->saw_syn != (p->syn_ct && p->syn_ct == p->ct) ||
++	    in->epoch != ctx->guard.epoch || p->ct != in->ct ||
++	    p->lan != in->lan || p->sit != in->sit ||
++	    !ether_addr_equal(in->client_mac, p->client_mac) ||
++	    !ipv6_addr_equal(&in->flow.saddr, &p->flow.saddr) ||
++	    !ipv6_addr_equal(&in->flow.daddr, &p->flow.daddr) ||
++	    in->flow.flowlabel != p->flow.flowlabel || in->flow.flowi6_proto != IPPROTO_TCP ||
++	    in->flow.fl6_sport != p->flow.fl6_sport || in->flow.fl6_dport != p->flow.fl6_dport)
++		goto fail;
++	if (!ctx->captured)
++		err = ppe53_path_snapshot(eth, p, &ctx->guard, s);
++	else
++		err = ppe53_path_revalidate(eth, p, &ctx->guard, s);
++	if (err)
++		goto fail;
++	ctx->captured = true;
++	route->local = s->local;
++	route->peer = s->peer;
++	route->gateway = s->gateway;
++	route->wan = s->wan;
++	route->port = s->port;
++	ether_addr_copy(route->wan_mac, s->wan_mac);
++	ether_addr_copy(route->gateway_mac, s->gateway_mac);
++	ether_addr_copy(route->lan_mac, s->lan_mac);
++	route->path = s->path;
++	route->queue = s->queue;
++	route->bss = s->bss;
++	route->wcid = s->wcid;
++	return 0;
++fail:
++	ctx->failed = true;
++	return err;
++}
++#endif
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.h b/drivers/net/ethernet/mediatek/mtk_ppe.h
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -344,10 +344,12 @@
+ 
+ 	void *acct_table;
+ 
+-	/* Preserve PPE2 layout. PPE3 uses lab_ready/active and slot/entry 0. */
++	/* Keep the old lab fields at their original offsets. */
+ 	bool lab_ready, lab_busy, lab_active;
+ 	u16 lab_slot[2];
+ 	struct mtk_foe_entry lab_entry[2];
++	struct mtk_6rd_tap *pair_tap;
++	atomic64_t pair_miss, pair_path, pair_reject, pair_candidate;
+ };
+ 
+ struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index);
+@@ -407,9 +409,11 @@
+ 			    unsigned int queue);
+ int mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_flow_entry *entry);
+ void mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry);
+-struct in6_addr;
+-int mtk_ppe_6rd_trial(struct mtk_ppe *ppe, const struct in6_addr *client,
+-		      __be32 local, __be32 peer);
++struct seq_file;
++int ppe53_command(struct mtk_ppe *ppe, const char *buf, size_t count);
++void ppe53_status(struct seq_file *m);
++void ppe55_sysfs_init(struct mtk_eth *eth);
++int mtk_ppe_6rd_sample(struct mtk_ppe *ppe);
+ int mtk_ppe_debugfs_init(struct mtk_ppe *ppe, int index);
+ void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+ 			     int *idle);
+diff --git a/drivers/net/ethernet/mediatek/ppe53_engine.h b/drivers/net/ethernet/mediatek/ppe53_engine.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/ppe53_engine.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _PPE53_ENGINE_H
++#define _PPE53_ENGINE_H
++
++#include <linux/if_ether.h>
++#include <net/flow.h>
++
++struct mtk_eth;
++struct nf_conn;
++
++#define PPE57_DIAG 1
++struct ppe57_diag {
++	const char *reason, *detail;
++	const char *bucket;
++	u32 ib1, slot, engine, state, retired;
++	bool tc_owner;
++};
++
++/* Immutable after detaching the tap and synchronize_net(). Caller pins ct. */
++struct ppe53_input {
++	struct ppe57_diag *diag;
++	struct flowi6 flow;
++	struct nf_conn *ct;
++	u64 epoch, event_seq;
++	int lan, sit;
++	u8 client_mac[ETH_ALEN];
++	bool tx, rx, conflict, saw_syn;
++};
++
++/* Value-only: fully zeroed by engine before each RTNL lookup. */
++struct ppe53_route {
++	__be32 local, peer, gateway;
++	int wan, port;
++	u8 wan_mac[ETH_ALEN], gateway_mac[ETH_ALEN], lan_mac[ETH_ALEN];
++	u8 path;	/* 0/1 WDMA, 2 wired DSA lan2 (port 1) */
++	u8 queue, bss;
++	u16 wcid;
++};
++
++typedef int (*ppe53_resolve_fn)(struct mtk_eth *eth, const struct ppe53_input *in,
++				struct ppe53_route *route);
++
++/* Process context; caller holds parent device lock and RTNL throughout.
++ * resolve must also check control epoch and policy; never called under ppe_lock.
++ */
++int ppe53_engine_run(struct mtk_eth *eth, const struct ppe53_input *in,
++		     ppe53_resolve_fn resolve);
++/* Process or softirq; takes ppe_lock itself. NULL matches any engine. */
++void ppe53_engine_revoke(struct mtk_eth *eth, int reason);
++bool ppe53_engine_busy(void);
++
++/* Internal to mtk_eth. No module ABI or userspace entry point. */
++int ppe53_engine_interlock(void);
++bool ppe53_tc_trylock(void);
++void ppe53_tc_unlock(void);
++int ppe53_wed_get(struct mtk_eth *eth, unsigned int index);
++void ppe53_wed_put(struct mtk_eth *eth, unsigned int index);
++
++#endif
+diff --git a/drivers/net/ethernet/mediatek/ppe53_events.h b/drivers/net/ethernet/mediatek/ppe53_events.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/ppe53_events.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _PPE53_EVENTS_H
++#define _PPE53_EVENTS_H
++
++#include <linux/types.h>
++
++/* Registration status only, not a station liveness or policy guarantee. */
++bool ppe53_events_ready(void);
++u64 ppe53_events_seq(void);
++void ppe53_invalidate(int reason);
++
++#endif
+diff --git a/drivers/net/ethernet/mediatek/ppe53_path.h b/drivers/net/ethernet/mediatek/ppe53_path.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/ppe53_path.h
+@@ -0,0 +1,390 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Include in Online52 mtk_ppe.c after mtk_6rd_up(), with observer.patch.
++ * Process context, parent device lock + RTNL. No PPE/WED calls or writes.
++ */
++#ifndef _PPE53_PATH_H
++#define _PPE53_PATH_H
++#ifdef __KERNEL__
++#include <net/ip_fib.h>
++#include <net/netfilter/nf_conntrack_l4proto.h>
++#endif
++
++struct ppe53_path_guard {
++	u64 epoch, seq;
++	bool (*valid)(u64 epoch, u64 seq);
++};
++
++struct ppe53_link {
++	int ifindex, up, down;
++	u32 mtu;
++};
++
++struct ppe53_inner {
++	struct in6_addr nexthop;
++	u32 cookie, table, metric, flags, mtu;
++	int out;
++};
++
++/* No retained netdev, dst, neighbour, FDB, switch, wifi or tunnel pointers.
++ * ct is an identity comparison only, borrowed from the pinned input.
++ */
++struct ppe53_path {
++	struct nf_conn *ct;
++	u64 epoch, seq;
++	unsigned long status;
++	struct in6_addr client, server;
++	__be16 sport, dport;
++	__be32 tx_label, rx_label;
++	u32 ct_mark, tx_mark, rx_mark, dev_seq;
++	int gen4, gen6;
++	struct ppe53_inner tx, rx;
++	struct ppe53_link bridge, tunnel, uplink, lower, conduit;
++	__be32 local, peer, gateway;
++	int wan, port, link;
++	u32 outer_mark, outer_mtu, outer_flags, outer_table, outer_metric;
++	__be32 outer_prefix;
++	u8 outer_plen;
++	u8 ttl, tos, proto, path, queue, bss;
++	__be16 frag_off;
++	u16 wcid;
++	u8 wan_mac[ETH_ALEN], gateway_mac[ETH_ALEN], lan_mac[ETH_ALEN];
++	u8 sta[ETH_ALEN], port_mac[ETH_ALEN], gmac_mac[ETH_ALEN];
++};
++
++static bool ppe53_path_ct(const struct mtk_6rd_probe *p)
++{
++	const struct flowi6 *f = &p->flow;
++	struct nf_tcp_net *tcp = nf_tcp_pernet(&init_net);
++
++	return p->ct && p->tx && p->rx && !p->conflict && mtk_6rd_he(f) &&
++	       f->flowi6_proto == IPPROTO_TCP && f->fl6_sport == htons(49061) &&
++	       f->fl6_dport == htons(443) && (ntohl(f->daddr.s6_addr32[0]) >> 29) == 1 &&
++	       !ipv6_addr_equal(&f->saddr, &f->daddr) && is_valid_ether_addr(p->client_mac) &&
++	       p->tx_mark == 0x10000 && !p->rx_mark && p->tx_cookie && p->rx_cookie &&
++	       !((f->flowlabel | p->rx_label) & ~IPV6_FLOWLABEL_MASK) &&
++	       p->dev_seq == READ_ONCE(init_net.dev_base_seq) &&
++	       READ_ONCE(init_net.ct.sysctl_checksum) && !READ_ONCE(tcp->tcp_be_liberal) &&
++	       !READ_ONCE(tcp->tcp_ignore_invalid_rst) &&
++	       (!READ_ONCE(tcp->tcp_loose) || p->syn_ct == p->ct) &&
++	       nf_ct_tuple(p->ct, IP_CT_DIR_ORIGINAL)->dst.dir == IP_CT_DIR_ORIGINAL &&
++	       nf_ct_tuple(p->ct, IP_CT_DIR_REPLY)->dst.dir == IP_CT_DIR_REPLY &&
++	       mtk_6rd_established(p->ct, f);
++}
++
++static bool ppe53_link_read(struct net_device *dev, struct ppe53_link *l)
++{
++	if (!mtk_6rd_up(dev) || !netif_device_present(dev) ||
++	    dev->reg_state != NETREG_REGISTERED || dev_net(dev) != &init_net ||
++	    dev->ifindex <= 0 || __dev_get_by_index(&init_net, dev->ifindex) != dev)
++		return false;
++	l->ifindex = dev->ifindex;
++	l->mtu = dev->mtu;
++	l->up = atomic_read(&dev->carrier_up_count);
++	l->down = atomic_read(&dev->carrier_down_count);
++	return true;
++}
++
++static bool ppe53_dsa_user(struct dsa_port *dp, struct net_device *dev,
++			   const char *label, unsigned int index)
++{
++	const char *name;
++
++	return !IS_ERR_OR_NULL(dp) && dsa_port_is_user(dp) && dp->user == dev &&
++	       dp->index == index && !dp->lag && !dp->cpu_port_in_lag && dp->dn &&
++	       !of_property_read_string(dp->dn, "label", &name) && !strcmp(name, label);
++}
++
++static int ppe53_lower(struct mtk_eth *eth, struct net_device *lan,
++		       struct net_device *wan, struct ppe53_path *s)
++{
++	struct dsa_port *dp = dsa_port_from_netdev(wan), *lp;
++	struct net_device *gmac = eth->netdev[0], *port;
++	struct net_device_path_stack stack = {};
++	const struct net_device_path *hop = &stack.path[1];
++	int err;
++
++	if (!ppe53_dsa_user(dp, wan, "wan", 0) || !dp->cpu_dp ||
++	    !dsa_port_is_cpu(dp->cpu_dp) || dp->cpu_dp->index != 5 ||
++	    !dp->cpu_dp->tag_ops || dp->cpu_dp->ds != dp->ds ||
++	    dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MTK ||
++	    !of_device_is_compatible(dp->ds->dev->of_node, "airoha,an8855-switch") ||
++	    !ppe53_link_read(gmac, &s->conduit) || dsa_port_to_conduit(dp) != gmac ||
++	    !is_valid_ether_addr(gmac->dev_addr))
++		return -ENODEV;
++	ether_addr_copy(s->gmac_mac, gmac->dev_addr);
++	port = br_fdb_find_port(lan, s->sta, 0);
++	if (!ppe53_link_read(port, &s->lower) || !netif_is_bridge_port(port) ||
++	    netdev_master_upper_dev_get(port) != lan || port->type != ARPHRD_ETHER ||
++	    port->mtu != 1500 || !is_valid_ether_addr(port->dev_addr) ||
++	    br_port_get_stp_state(port) != BR_STATE_FORWARDING ||
++	    br_port_flag_is_set(port, BR_ISOLATED | BR_PORT_LOCKED | BR_PORT_MAB))
++		return -ENOLINK;
++	s->port = port->ifindex;
++	ether_addr_copy(s->port_mac, port->dev_addr);
++	rcu_read_lock();
++	err = dev_fill_forward_path(lan, s->sta, &stack);
++	rcu_read_unlock();
++	/* Compare to the RTNL-stable port, don't dereference a path pointer. */
++	if (err || stack.num_paths < 2 || stack.path[0].type != DEV_PATH_BRIDGE ||
++	    stack.path[0].dev != lan || stack.path[0].bridge.vlan_id ||
++	    stack.path[0].bridge.vlan_mode != DEV_PATH_BR_VLAN_KEEP || hop->dev != port ||
++	    br_fdb_find_port(lan, s->sta, 0) != port)
++		return -ENOLINK;
++	if (stack.num_paths == 2 && hop->type == DEV_PATH_MTK_WDMA) {
++		/* MT7915's callback may return 0x3ff instead of a STA index.
++		 * This is encodable, but it does not identify a station.
++		 */
++		if (!port->ieee80211_ptr || hop->mtk_wdma.wdma_idx > 1 ||
++		    hop->mtk_wdma.queue > 3 || hop->mtk_wdma.bss > 63 ||
++		    !hop->mtk_wdma.wcid || hop->mtk_wdma.wcid >= 0x3ff ||
++		    hop->mtk_wdma.amsdu)
++			return -EOPNOTSUPP;
++		s->path = hop->mtk_wdma.wdma_idx;
++		s->queue = hop->mtk_wdma.queue;
++		s->bss = hop->mtk_wdma.bss;
++		s->wcid = hop->mtk_wdma.wcid;
++		return 0;
++	}
++	if (stack.num_paths != 3 || hop->type != DEV_PATH_DSA || hop->dsa.port != 1 ||
++	    hop->dsa.proto != DSA_TAG_PROTO_MTK || stack.path[2].type != DEV_PATH_ETHERNET ||
++	    stack.path[2].dev != gmac || port != __dev_get_by_name(&init_net, "lan2"))
++		return -ENODEV;
++	lp = dsa_port_from_netdev(port);
++	if (!ppe53_dsa_user(lp, port, "lan2", 1) || lp->ds != dp->ds ||
++	    lp->cpu_dp != dp->cpu_dp || dsa_port_to_conduit(lp) != gmac)
++		return -ENODEV;
++	s->path = MTK_6RD_WIRED;
++	return 0;
++}
++
++static int ppe53_route6(const struct mtk_6rd_probe *p, struct net_device *in,
++			struct net_device *out, bool reply, struct ppe53_inner *v)
++{
++	struct flowi6 f = {
++		.flowi6_iif = in->ifindex,
++		.flowi6_mark = reply ? p->rx_mark : p->tx_mark,
++		.flowi6_proto = IPPROTO_TCP,
++		.flowlabel = reply ? p->rx_label : p->flow.flowlabel,
++		.saddr = reply ? p->flow.daddr : p->flow.saddr,
++		.daddr = reply ? p->flow.saddr : p->flow.daddr,
++		.fl6_sport = reply ? p->flow.fl6_dport : p->flow.fl6_sport,
++		.fl6_dport = reply ? p->flow.fl6_sport : p->flow.fl6_dport,
++	};
++	const struct fib6_info *from;
++	const struct rt6_info *rt;
++	struct dst_entry *dst;
++	int err = -ENETUNREACH;
++
++	rcu_read_lock();
++	dst = ip6_route_input_lookup(&init_net, in, &f, NULL, RT6_LOOKUP_F_HAS_SADDR);
++	if (dst->error || dst_dev(dst) != out || dst->input != ip6_forward ||
++	    dst->output != ip6_output || dst_xfrm(dst) || dst->lwtstate)
++		goto put;
++	rt = dst_rt6_info(dst);
++	from = rcu_dereference(rt->from);
++	if (!from || !from->fib6_table || from->fib6_type != RTN_UNICAST ||
++	    from->nh || READ_ONCE(from->fib6_nsiblings))
++		goto put;
++	v->cookie = rt6_get_cookie(rt);
++	v->table = from->fib6_table->tb6_id;
++	v->metric = from->fib6_metric;
++	v->flags = rt->rt6i_flags;
++	v->mtu = dst_mtu(dst);
++	v->out = out->ifindex;
++	v->nexthop = *rt6_nexthop(rt, &f.daddr);
++	if (v->cookie != (reply ? p->rx_cookie : p->tx_cookie) || v->mtu != out->mtu ||
++	    (reply && !ipv6_addr_equal(&v->nexthop, &p->flow.saddr)))
++		goto put;
++	err = 0;
++put:
++	rcu_read_unlock();
++	dst_release(dst);
++	return err;
++}
++
++static int ppe53_underlay(struct net_device *sit, struct net_device *wan,
++			  struct ppe53_path *s)
++{
++	struct ip_tunnel *tun;
++	struct in_device *in;
++	struct fib_result fib = {};
++	struct flowi4 fl4, key;
++	struct rtable *rt;
++	int err = -ENETUNREACH;
++
++	if (sit->type != ARPHRD_SIT || !(sit->flags & IFF_POINTOPOINT) ||
++	    (sit->priv_flags & IFF_ISATAP) || !sit->rtnl_link_ops ||
++	    !sit->rtnl_link_ops->kind || strcmp(sit->rtnl_link_ops->kind, "sit") ||
++	    sit->rtnl_link_ops->priv_size != sizeof(*tun))
++		return -EOPNOTSUPP;
++	tun = netdev_priv(sit);
++	if (tun->dev != sit || tun->net != &init_net || tun->fwmark || tun->collect_md ||
++	    !ip_tunnel_flags_empty(tun->parms.i_flags) ||
++	    !ip_tunnel_flags_empty(tun->parms.o_flags) || tun->parms.i_key ||
++	    tun->parms.o_key || tun->encap.type || tun->hlen || tun->ignore_df ||
++	    (tun->parms.link && tun->parms.link != wan->ifindex) ||
++	    tun->parms.iph.version != 4 || tun->parms.iph.ihl != 5 ||
++	    tun->parms.iph.protocol != IPPROTO_IPV6 || tun->parms.iph.tos ||
++	    tun->parms.iph.ttl != 64 || tun->parms.iph.frag_off != htons(IP_DF) ||
++	    !tun->parms.iph.saddr || !tun->parms.iph.daddr ||
++	    tun->parms.iph.saddr == tun->parms.iph.daddr)
++		return -EOPNOTSUPP;
++	s->local = tun->parms.iph.saddr;
++	s->peer = tun->parms.iph.daddr;
++	s->ttl = tun->parms.iph.ttl;
++	s->tos = tun->parms.iph.tos;
++	s->frag_off = tun->parms.iph.frag_off;
++	s->proto = tun->parms.iph.protocol;
++	s->link = tun->parms.link;
++	s->outer_mark = tun->fwmark;
++	/* Mirror sit.c on cache miss: never inject wan ifindex or inner mark. */
++	flowi4_init_output(&fl4, s->link, s->outer_mark, s->tos, RT_SCOPE_UNIVERSE,
++			   s->proto, 0, s->peer, s->local, 0, 0, sock_net_uid(&init_net, NULL));
++	/* Exclude ECMP, fallback and competing defaults. Do not retain FIB
++	 * pointers or carry fib_lookup's mutable flow key into output.
++	 */
++	key = fl4;
++	in = __in_dev_get_rtnl(wan);
++	rcu_read_lock();
++	if (!in || inet_confirm_addr(&init_net, in, 0, s->local, RT_SCOPE_UNIVERSE) != s->local) {
++		rcu_read_unlock();
++		return -EADDRNOTAVAIL;
++	}
++	if (fib_lookup(&init_net, &key, &fib, 0) || !fib.fi || !fib.table || !fib.nhc ||
++	    fib.type != RTN_UNICAST || fib.fi->nh || fib.fi->fib_nhs != 1 ||
++	    (!fib.prefixlen && fib.table->tb_num_default != 1) ||
++	    fib.nhc->nhc_dev != wan || fib.nhc->nhc_gw_family != AF_INET || fib.nhc->nhc_lwtstate) {
++		rcu_read_unlock();
++		return -ENETUNREACH;
++	}
++	s->outer_table = fib.table->tb_id;
++	s->outer_metric = fib.fi->fib_priority;
++	s->outer_prefix = fib.prefix;
++	s->outer_plen = fib.prefixlen;
++	s->gateway = fib.nhc->nhc_gw.ipv4;
++	rcu_read_unlock();
++	rt = ip_route_output_flow(&init_net, &fl4, NULL);
++	if (IS_ERR(rt))
++		return PTR_ERR(rt);
++	if (rt->dst.error || dst_dev(&rt->dst) != wan || dst_xfrm(&rt->dst) ||
++	    rt->dst.lwtstate || rt->rt_type != RTN_UNICAST || rt->rt_gw_family != AF_INET ||
++	    !rt->rt_uses_gateway || rt->rt_is_input || rt->rt_genid != s->gen4 ||
++	    ip_mtu_locked(&rt->dst) || fl4.saddr != s->local || fl4.daddr != s->peer)
++		goto put;
++	s->wan = wan->ifindex;
++	s->outer_mtu = dst4_mtu(&rt->dst);
++	s->outer_flags = rt->rt_flags;
++	if (s->outer_mtu != 1500 || !s->gateway || s->gateway == s->local ||
++	    rt_nexthop(rt, s->peer) != s->gateway)
++		goto put;
++	err = -EHOSTUNREACH;
++	if (!mtk_6rd_neigh(&arp_tbl, wan, &s->gateway, s->gateway_mac) ||
++	    ether_addr_equal(s->gateway_mac, s->sta))
++		goto put;
++	err = 0;
++put:
++	ip_rt_put(rt);
++	return err;
++}
++
++static int ppe53_collect(struct mtk_eth *eth, const struct mtk_6rd_probe *p,
++			 const struct ppe53_path_guard *guard, struct ppe53_path *s)
++{
++	struct net_device *lan, *sit, *wan;
++	int err;
++
++	ASSERT_RTNL();
++	if (!guard || !guard->valid || !guard->epoch ||
++	    !guard->valid(guard->epoch, guard->seq) || !p || !ppe53_path_ct(p))
++		return -EACCES;
++	if (!eth || !eth->soc || eth->soc->version != 2 || eth->soc->offload_version != 2 ||
++	    eth->soc->hash_offset != 4 || eth->soc->ppe_num != 2 ||
++	    eth->soc->foe_entry_size != MTK_FOE_ENTRY_V2_SIZE ||
++	    test_bit(MTK_RESETTING, &eth->state) ||
++	    !READ_ONCE(init_net.ipv6.devconf_all->forwarding))
++		return -ENODEV;
++	s->epoch = guard->epoch;
++	s->seq = guard->seq;
++	s->ct = p->ct;
++	s->status = READ_ONCE(p->ct->status);
++	s->ct_mark = READ_ONCE(p->ct->mark);
++	s->tx_mark = p->tx_mark;
++	s->rx_mark = p->rx_mark;
++	s->client = p->flow.saddr;
++	s->server = p->flow.daddr;
++	s->sport = p->flow.fl6_sport;
++	s->dport = p->flow.fl6_dport;
++	s->tx_label = p->flow.flowlabel;
++	s->rx_label = p->rx_label;
++	s->dev_seq = p->dev_seq;
++	s->gen4 = rt_genid_ipv4(&init_net);
++	s->gen6 = rt_genid_ipv6(&init_net);
++	lan = __dev_get_by_name(&init_net, "br-lan");
++	sit = __dev_get_by_name(&init_net, "6in4-henet");
++	wan = __dev_get_by_name(&init_net, "wan");
++	if (!ppe53_link_read(lan, &s->bridge) || !ppe53_link_read(sit, &s->tunnel) ||
++	    !ppe53_link_read(wan, &s->uplink) || lan->ifindex != p->lan || sit->ifindex != p->sit ||
++	    !netif_is_bridge_master(lan) || br_vlan_enabled(lan) ||
++	    !is_valid_ether_addr(lan->dev_addr) ||
++	    !ipv6_chk_prefix(&s->client, lan) || ipv6_chk_addr(&init_net, &s->client, NULL, 0) ||
++	    wan->type != ARPHRD_ETHER || netif_is_bridge_port(wan) ||
++	    !is_valid_ether_addr(wan->dev_addr) ||
++	    netdev_has_any_upper_dev(wan) || netdev_has_any_upper_dev(lan) ||
++	    netdev_has_any_upper_dev(sit) ||
++	    lan->mtu != 1500 || sit->mtu != 1480 || wan->mtu != 1500)
++		return -ENODEV;
++	ether_addr_copy(s->lan_mac, lan->dev_addr);
++	ether_addr_copy(s->wan_mac, wan->dev_addr);
++	if (!mtk_6rd_neigh(&nd_tbl, lan, &s->client, s->sta) ||
++	    !ether_addr_equal(s->sta, p->client_mac))
++		return -EHOSTUNREACH;
++	err = ppe53_lower(eth, lan, wan, s);
++	if (!err)
++		err = ppe53_route6(p, lan, sit, false, &s->tx);
++	if (!err)
++		err = ppe53_route6(p, sit, lan, true, &s->rx);
++	if (!err)
++		err = ppe53_underlay(sit, wan, s);
++	if (err)
++		return err;
++	if (test_bit(MTK_RESETTING, &eth->state) || !ppe53_path_ct(p) ||
++	    s->ct_mark != READ_ONCE(p->ct->mark) || s->status != READ_ONCE(p->ct->status) ||
++	    s->gen4 != rt_genid_ipv4(&init_net) || s->gen6 != rt_genid_ipv6(&init_net) ||
++	    !guard->valid(s->epoch, s->seq))
++		return -ESTALE;
++	return 0;
++}
++
++/* Zero the full object (including padding) before populating named fields.
++ * No struct assignment on the copied snapshot; deterministic comparison.
++ */
++static int ppe53_path_revalidate(struct mtk_eth *eth, const struct mtk_6rd_probe *p,
++				 const struct ppe53_path_guard *guard,
++				 const struct ppe53_path *saved)
++{
++	struct ppe53_path now;
++	int err;
++
++	if (!saved || !p || !p->ct || saved->ct != p->ct)
++		return -ESTALE;
++	memset(&now, 0, sizeof(now));
++	err = ppe53_collect(eth, p, guard, &now);
++	return err ?: (memcmp(&now, saved, sizeof(now)) ? -ESTALE : 0);
++}
++
++static int ppe53_path_snapshot(struct mtk_eth *eth, const struct mtk_6rd_probe *p,
++			       const struct ppe53_path_guard *guard, struct ppe53_path *saved)
++{
++	int err;
++
++	if (!saved)
++		return -EINVAL;
++	memset(saved, 0, sizeof(*saved));
++	err = ppe53_collect(eth, p, guard, saved);
++	if (!err)
++		err = ppe53_path_revalidate(eth, p, guard, saved);
++	if (err)
++		memset(saved, 0, sizeof(*saved));
++	return err;
++}
++#endif
+diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -5752,6 +5752,7 @@
+ 	netif_napi_add(eth->dummy_dev, &eth->rx_napi, mtk_napi_rx);
+ 
+ 	platform_set_drvdata(pdev, eth);
++	ppe55_sysfs_init(eth);
+ 	schedule_delayed_work(&eth->reset.monitor_work,
+ 			      MTK_DMA_MONITOR_TIMEOUT);
+ 
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.c b/drivers/net/ethernet/mediatek/mtk_ppe.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -2,6 +2,8 @@
+ /* Copyright (C) 2020 Felix Fietkau <nbd@nbd.name> */
+ 
+ #include <linux/kernel.h>
++#include <linux/timer.h>
++#include <net/netfilter/nf_conntrack_l4proto.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/etherdevice.h>
+@@ -20,6 +22,8 @@
+ #include <net/ip_tunnels.h>
+ #include <net/ndisc.h>
+ #include <net/netfilter/nf_conntrack.h>
++#include <net/netfilter/nf_conntrack_extend.h>
++#include <net/netfilter/nf_conntrack_zones.h>
+ #include <net/rtnetlink.h>
+ 
+ #include <net/dst_metadata.h>
+@@ -27,11 +31,14 @@
+ #include <net/ipv6.h>
+ 
+ #include "mtk_eth_soc.h"
++#include "ppe53_engine.h"
+ #include "mtk_ppe.h"
+ #include "mtk_ppe_regs.h"
+ 
+ static DEFINE_SPINLOCK(ppe_lock);
+ 
++static void ppe53_cancel_locked(struct mtk_eth *eth, int reason);
++
+ static const struct rhashtable_params mtk_flow_l2_ht_params = {
+ 	.head_offset = offsetof(struct mtk_flow_entry, l2_node),
+ 	.key_offset = offsetof(struct mtk_flow_entry, data.bridge),
+@@ -548,8 +555,8 @@
+ 	if (entry->hash != 0xffff && set_state) {
+ 		struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, entry->hash);
+ 
+-		hwe->ib1 &= ~MTK_FOE_IB1_STATE;
+-		hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_INVALID);
++		WRITE_ONCE(hwe->ib1, (READ_ONCE(hwe->ib1) & ~MTK_FOE_IB1_STATE) |
++			   FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_INVALID));
+ 		dma_wmb();
+ 		mtk_ppe_cache_clear(ppe);
+ 	}
+@@ -668,7 +675,7 @@
+ 
+ static void
+ __mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_foe_entry *entry,
+-		       u16 hash)
++		       u16 hash, bool paired)
+ {
+ 	struct mtk_foe_accounting *acct;
+ 	struct mtk_eth *eth = ppe->eth;
+@@ -689,7 +696,16 @@
+ 	hwe = mtk_foe_get_entry(ppe, hash);
+ 	memcpy(&hwe->data, &entry->data, eth->soc->foe_entry_size - sizeof(hwe->ib1));
+ 	wmb();
+-	hwe->ib1 = entry->ib1;
++	WRITE_ONCE(hwe->ib1, entry->ib1);
++
++	/* Paired images already contain MIB_CNT. Never stall the expiry
++	 * timer for a serial MIB poll (up to one second) under ppe_lock.
++	 */
++	if (paired) {
++		dma_wmb();
++		mtk_ppe_cache_clear(ppe);
++		return;
++	}
+ 
+ 	if (ppe->accounting) {
+ 		if (mtk_is_netsys_v2_or_greater(eth))
+@@ -710,164 +726,225 @@
+ 	mtk_ppe_cache_clear(ppe);
+ }
+ 
+-/* PPE3: one CAP_NET_ADMIN-authorized TX experiment. No decap: hardware
+- * matching of outer addresses has not been demonstrated on this device.
+- */
++/* One isolated, explicitly marked TCP fixture. No user-supplied keys. */
+ #define MTK_6RD_SP_V2	GENMASK(11, 8)
+-#define MTK_6RD_LEASE	(3 * HZ)
++#define MTK_6RD_WIRED	2 /* path selector, not a PPE index */
++#define MTK_6RD_MARK	0x36524435
++#define MTK_6RD_HE_MARK	0x36524436
+ 
+ struct mtk_6rd_probe {
+ 	struct flowi6 flow;
+ 	__be32 local, peer;
+ 	struct completion seen;
+-	struct nf_conn *ct;
++	spinlock_t lock; /* protects the two observations and pinned CT */
++	struct nf_conn *ct, *syn_ct;
+ 	int lan, sit;
++	__be32 rx_label;
++	u32 tx_mark, rx_mark, tx_cookie, rx_cookie, dev_seq;
+ 	u8 client_mac[ETH_ALEN];
++	bool tx, rx, conflict;
+ };
+ 
+-static void mtk_6rd_flow(struct flowi6 *flow, const struct in6_addr *client)
++static void mtk_6rd_flow(struct mtk_6rd_probe *p)
+ {
+-	flow->saddr = *client;
+-	ipv6_addr_set(&flow->daddr, htonl(0x26064700), 0, 0, htonl(0x68107b60));
++	struct flowi6 *flow = &p->flow;
++
++	ipv6_addr_set(&flow->saddr, htonl(0x20010db8), htonl(0x10000), 0, htonl(2));
++	ipv6_addr_set(&flow->daddr, htonl(0x20010db8), htonl(0x20000), 0, htonl(2));
+ 	flow->flowi6_proto = IPPROTO_TCP;
+ 	flow->fl6_sport = htons(49061);
+ 	flow->fl6_dport = htons(443);
++	p->local = htonl(0xc0000201);
++	p->peer = htonl(0xc6336402);
+ }
+ 
+-static int mtk_6rd_build(struct mtk_eth *eth, struct mtk_foe_entry *out,
+-			struct mtk_6rd_probe *p, u8 *src, u8 *dst)
++static bool mtk_6rd_tuple(const struct nf_conntrack_tuple *t, const struct flowi6 *f,
++			  bool reply)
+ {
+-	struct mtk_foe_ipv6_6rd *t = &out->ipv6_6rd;
+-	struct flowi6 *f = &p->flow;
+-	u32 sum;
+-	int err;
+-
+-	err = mtk_foe_entry_prepare(eth, out, MTK_PPE_PKT_TYPE_IPV6_6RD,
+-				    IPPROTO_TCP, PSE_GDM1_PORT, src, dst);
+-	if (err)
+-		return err;
+-	err = mtk_foe_entry_set_ipv6_tuple(eth, out, f->saddr.s6_addr32,
+-					   f->fl6_sport, f->daddr.s6_addr32,
+-					   f->fl6_dport);
+-	if (err)
+-		return err;
+-	t->tunnel_src_ip = ntohl(p->local);
+-	t->tunnel_dest_ip = ntohl(p->peer);
+-	/* Uncomplemented HNAT v2 IPv4 sum without length and ID. */
+-	t->ttl = 64;
+-	t->flag = 2;
+-	t->per_flow_6rd_id = 1;
+-	sum = 0x4500 + 0x4000 + (t->ttl << 8) + IPPROTO_IPV6;
+-	sum += (t->tunnel_src_ip >> 16) + (t->tunnel_src_ip & 0xffff);
+-	sum += (t->tunnel_dest_ip >> 16) + (t->tunnel_dest_ip & 0xffff);
+-	sum = (sum & 0xffff) + (sum >> 16);
+-	t->hdr_csum = (sum & 0xffff) + (sum >> 16);
+-
+-	err = mtk_foe_entry_set_dsa(eth, out, 0);
+-	if (err)
+-		return err;
+-	return mtk_foe_entry_set_queue(eth, out, 3);
++	return t->src.l3num == NFPROTO_IPV6 && t->dst.protonum == IPPROTO_TCP &&
++	       ipv6_addr_equal(&t->src.u3.in6, reply ? &f->daddr : &f->saddr) &&
++	       ipv6_addr_equal(&t->dst.u3.in6, reply ? &f->saddr : &f->daddr) &&
++	       t->src.u.tcp.port == (reply ? f->fl6_dport : f->fl6_sport) &&
++	       t->dst.u.tcp.port == (reply ? f->fl6_sport : f->fl6_dport);
+ }
+ 
+-/* The software flow list and both engines must agree. Never allocate a
+- * slot or replace a binding. Only the native 5T learned by WED qualifies.
+- */
+-static int mtk_6rd_slot(struct mtk_eth *eth, struct mtk_foe_entry *out, int wed)
++static bool mtk_6rd_he(const struct flowi6 *f)
+ {
+-	u32 base = mtk_ppe_hash_entry(eth, out);
+-	int i, j, slot = -ENOENT;
+-
+-	for (j = 0; j < 2; j++) {
+-		struct mtk_ppe *ppe = eth->ppe[j];
+-
+-		if (!ppe || !ppe->lab_ready || ppe->lab_active ||
+-		    !hlist_empty(&ppe->foe_flow[base / eth->soc->hash_offset]))
+-			return -EBUSY;
+-		for (i = base; i < base + eth->soc->hash_offset; i++) {
+-			struct mtk_foe_entry *hw = mtk_foe_get_entry(ppe, i);
+-			u32 ib1 = READ_ONCE(hw->ib1);
+-			u32 sp = FIELD_GET(MTK_6RD_SP_V2, ib1);
+-
+-			if (!FIELD_GET(MTK_FOE_IB1_STATE, ib1))
+-				continue;
+-			dma_rmb();
+-			if (memcmp(hw->data, out->data, offsetof(struct mtk_foe_ipv6, _rsv)))
+-				continue;
+-			dma_rmb();
+-			if (slot >= 0 || wed != j || sp != PSE_WDMA0_PORT + j ||
+-			    (ib1 & (MTK_FOE_IB1_STATIC | MTK_FOE_IB1_UDP | GENMASK(22, 20))) ||
+-			    FIELD_GET(MTK_FOE_IB1_STATE, ib1) != MTK_FOE_STATE_UNBIND ||
+-			    mtk_get_ib1_pkt_type(eth, ib1) != MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T ||
+-			    READ_ONCE(hw->ib1) != ib1)
+-				return -EAGAIN;
+-			out->ib1 |= ib1 & MTK_6RD_SP_V2;
+-			slot = i;
+-		}
+-	}
+-	return slot;
++	return f->saddr.s6_addr32[0] == htonl(0x20010470);
+ }
+ 
+-/* Inspect only an skb-owned object using inline accessors. nf_conntrack=m:
+- * nf_ct_get/tuple are header-only; get/put use the built-in core helpers.
+- */
+-static bool mtk_6rd_established(struct nf_conn *ct)
++static bool mtk_6rd_established(struct nf_conn *ct, const struct flowi6 *f)
+ {
+ 	unsigned long required = IPS_CONFIRMED | IPS_SEEN_REPLY | IPS_ASSURED;
+ 	unsigned long status = READ_ONCE(ct->status);
+ 
+ 	return (status & required) == required &&
+ 	       !(status & ~(required | IPS_NAT_DONE_MASK)) &&
+-	       nf_ct_l3num(ct) == NFPROTO_IPV6 && nf_ct_protonum(ct) == IPPROTO_TCP &&
+-	       !READ_ONCE(ct->mark) && !ct->zone.id && !ct->zone.flags &&
++	       nf_ct_net(ct) == &init_net && !ct->master &&
++	       READ_ONCE(ct->mark) == (mtk_6rd_he(f) ? MTK_6RD_HE_MARK : MTK_6RD_MARK) &&
++	       !ct->zone.id && !ct->zone.flags &&
++	       ct->zone.dir == NF_CT_DEFAULT_ZONE_DIR &&
++	       !nf_ct_ext_exist(ct, NF_CT_EXT_HELPER) &&
++	       mtk_6rd_tuple(nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL), f, false) &&
++	       mtk_6rd_tuple(nf_ct_tuple(ct, IP_CT_DIR_REPLY), f, true) &&
++	       !((READ_ONCE(ct->proto.tcp.seen[0].flags) |
++		  READ_ONCE(ct->proto.tcp.seen[1].flags)) & IP_CT_TCP_FLAG_BE_LIBERAL) &&
+ 	       READ_ONCE(ct->proto.tcp.state) == TCP_CONNTRACK_ESTABLISHED &&
+-	       nf_ct_expires(ct) > MTK_6RD_LEASE;
++	       nf_ct_expires(ct) > 3 * HZ;
+ }
+ 
+-/* Temporary observer, not an authorization hook. No packet is stolen or
+- * changed. Require a live, ordinary forwarded ACK after the FORWARD chain.
++/* The hook never authorizes forwarding. Require two actual forwarded ACKs
++ * from the same confirmed CT; neither marks nor table occupancy suffice.
+  */
+ static unsigned int mtk_6rd_observe(void *priv, struct sk_buff *skb,
+ 				    const struct nf_hook_state *state)
+ {
+ 	struct mtk_6rd_probe *p = priv;
+-	const struct flowi6 *f = &p->flow;
+-	const struct nf_conntrack_tuple *tuple;
+-	const struct ipv6hdr *ip = ipv6_hdr(skb);
++	struct flowi6 observed = {};
++	const struct flowi6 *f = &observed;
++	const struct dst_entry *dst = skb_dst(skb);
++	const struct net_device *lan, *sit;
++	const struct ipv6hdr *ip;
+ 	const struct tcphdr *th;
+ 	struct tcphdr hdr;
+ 	enum ip_conntrack_info info;
+ 	struct nf_conn *ct;
++	bool reply;
++	u32 cookie, seq;
+ 
+-	if (READ_ONCE(p->ct) || !state->in || !state->out || state->sk ||
+-	    strcmp(state->in->name, "br-lan") || strcmp(state->out->name, "6in4-henet") ||
+-	    IP6CB(skb)->iif != state->in->ifindex || skb->mark || skb_is_gso(skb) ||
+-	    skb->len > 1480 || (IP6CB(skb)->flags & ~IP6SKB_FORWARDED) ||
+-	    skb_vlan_tag_present(skb) ||
+-	    !skb_mac_header_was_set(skb) || skb_mac_header_len(skb) != ETH_HLEN ||
+-	    ip->nexthdr != IPPROTO_TCP || !ip->hop_limit || ipv6_get_dsfield(ip) ||
+-	    !ipv6_addr_equal(&ip->saddr, &f->saddr) || !ipv6_addr_equal(&ip->daddr, &f->daddr))
++	if (!state->in || !state->out || state->sk || skb->sk ||
++	    state->net != &init_net || skb->dev != state->out ||
++	    IP6CB(skb)->iif != state->in->ifindex || skb_is_gso(skb) ||
++	    skb->len > 1480 || IP6CB(skb)->flags || skb_vlan_tag_present(skb) ||
++	    skb->protocol != htons(ETH_P_IPV6) || skb_network_offset(skb) ||
++	    skb_headlen(skb) < sizeof(*ip) || skb_sec_path(skb) ||
++	    !dst || dst_dev(dst) != state->out || dst->error || dst_xfrm(dst) || dst->lwtstate)
+ 		return NF_ACCEPT;
+-	th = skb_header_pointer(skb, skb_network_offset(skb) + sizeof(*ip), sizeof(hdr), &hdr);
+-	if (!th || th->source != f->fl6_sport || th->dest != f->fl6_dport ||
+-	    !th->ack || th->syn || th->fin || th->rst || th->ece || th->cwr ||
+-	    th->doff < 5 || th->doff * 4 > ntohs(ip->payload_len))
++	ip = ipv6_hdr(skb);
++	if (ip->version != 6 || ip->nexthdr != IPPROTO_TCP || !ip->hop_limit ||
++	    ipv6_get_dsfield(ip) || sizeof(*ip) + ntohs(ip->payload_len) != skb->len)
+ 		return NF_ACCEPT;
+ 	ct = nf_ct_get(skb, &info);
+-	if (!ct || info != IP_CT_ESTABLISHED || !mtk_6rd_established(ct))
++	if (ct && info == IP_CT_NEW && skb->mark == 0x10000 &&
++	    READ_ONCE(ct->mark) == MTK_6RD_HE_MARK &&
++	    state->out->type == ARPHRD_SIT && netif_is_bridge_master(state->in) &&
++	    ip->saddr.s6_addr32[0] == htonl(0x20010470) &&
++	    (ntohl(ip->daddr.s6_addr32[0]) >> 29) == 1 &&
++	    READ_ONCE(ct->proto.tcp.state) == TCP_CONNTRACK_SYN_SENT) {
++		th = skb_header_pointer(skb, sizeof(*ip), sizeof(hdr), &hdr);
++		if (!th || !th->syn || th->ack || th->fin || th->rst ||
++		    th->source != htons(49061) || th->dest != htons(443) ||
++		    th->doff < 5 || th->doff * 4 != ntohs(ip->payload_len))
++			return NF_ACCEPT;
++		observed.saddr = ip->saddr;
++		observed.daddr = ip->daddr;
++		observed.fl6_sport = th->source;
++		observed.fl6_dport = th->dest;
++		if (!mtk_6rd_tuple(nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL), f, false))
++			return NF_ACCEPT;
++		spin_lock_bh(&p->lock);
++		if (!p->syn_ct && !p->ct) {
++			nf_conntrack_get(&ct->ct_general);
++			p->syn_ct = ct;
++		} else if (p->syn_ct != ct) {
++			p->conflict = true;
++		}
++		spin_unlock_bh(&p->lock);
++		return NF_ACCEPT;
++	}
++	if (!ct || (info != IP_CT_ESTABLISHED && info != IP_CT_ESTABLISHED_REPLY))
++		return NF_ACCEPT;
++	/* Only an explicitly marked, forwarded HE probe or the legacy fixture.
++	 * Never infer authorization from a zero mark or alter a packet.
++	 */
++	observed.saddr = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL)->src.u3.in6;
++	observed.daddr = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL)->dst.u3.in6;
++	observed.fl6_sport = htons(49061);
++	observed.fl6_dport = htons(443);
++	observed.flowi6_proto = IPPROTO_TCP;
++	if (mtk_6rd_he(f)) {
++		if ((ntohl(f->daddr.s6_addr32[0]) >> 29) != 1)
++			return NF_ACCEPT;
++		if (skb->mark != (info == IP_CT_ESTABLISHED ? 0x10000 : 0) ||
++		    READ_ONCE(ct->mark) != MTK_6RD_HE_MARK) {
++			/* A later protected packet must not leave a latched pair. */
++			spin_lock_bh(&p->lock);
++			if (p->ct == ct) {
++				p->conflict = true;
++				complete_all(&p->seen);
++			}
++			spin_unlock_bh(&p->lock);
++			return NF_ACCEPT;
++		}
++	} else {
++		struct mtk_6rd_probe fixed = {};
++
++		mtk_6rd_flow(&fixed);
++		if (skb->mark || !ipv6_addr_equal(&f->saddr, &fixed.flow.saddr) ||
++		    !ipv6_addr_equal(&f->daddr, &fixed.flow.daddr))
++			return NF_ACCEPT;
++	}
++	if (!mtk_6rd_established(ct, f))
++		return NF_ACCEPT;
++	reply = info == IP_CT_ESTABLISHED_REPLY;
++	lan = reply ? state->out : state->in;
++	sit = reply ? state->in : state->out;
++	if (sit->type != ARPHRD_SIT || !netif_is_bridge_master(lan) ||
++	    !ipv6_addr_equal(&ip->saddr, reply ? &f->daddr : &f->saddr) ||
++	    !ipv6_addr_equal(&ip->daddr, reply ? &f->saddr : &f->daddr))
++		return NF_ACCEPT;
++	if (!reply && (!skb_mac_header_was_set(skb) || skb_headroom(skb) < ETH_HLEN ||
++		       skb_mac_header_len(skb) != ETH_HLEN ||
++		       !is_valid_ether_addr(eth_hdr(skb)->h_source)))
++		return NF_ACCEPT;
++	th = skb_header_pointer(skb, sizeof(*ip), sizeof(hdr), &hdr);
++	if (!th || th->source != (reply ? f->fl6_dport : f->fl6_sport) ||
++	    th->dest != (reply ? f->fl6_sport : f->fl6_dport) ||
++	    !th->ack || th->syn || th->fin || th->rst || th->ece || th->cwr ||
++	    th->doff < 5 || th->doff * 4 > ntohs(ip->payload_len))
+ 		return NF_ACCEPT;
+-	tuple = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
+-	if (!ipv6_addr_equal(&tuple->src.u3.in6, &f->saddr) ||
+-	    !ipv6_addr_equal(&tuple->dst.u3.in6, &f->daddr) ||
+-	    tuple->src.u.tcp.port != f->fl6_sport || tuple->dst.u.tcp.port != f->fl6_dport)
++
++	/* IPv6 POST_ROUTING, plain IPv6 dst already required above. */
++	if (dst->ops->family != AF_INET6 || dst->input != ip6_forward ||
++	    dst->output != ip6_output)
+ 		return NF_ACCEPT;
+-	if (!cmpxchg(&p->ct, NULL, ct)) {
++	cookie = rt6_get_cookie(dst_rt6_info(dst));
++	seq = READ_ONCE(init_net.dev_base_seq);
++	spin_lock_bh(&p->lock);
++	if (!p->ct) {
++		p->dev_seq = seq;
+ 		nf_conntrack_get(&ct->ct_general);
+-		p->lan = state->in->ifindex;
+-		p->sit = state->out->ifindex;
++		p->ct = ct;
++		p->flow = observed;
++		p->lan = lan->ifindex;
++		p->sit = sit->ifindex;
++	}
++	if (p->ct != ct || (p->syn_ct && p->syn_ct != ct) ||
++	    p->lan != lan->ifindex || p->sit != sit->ifindex ||
++	    p->dev_seq != seq) {
++		p->conflict = true;
++	} else if (reply) {
++		if (p->rx && (p->rx_label != ip6_flowinfo(ip) ||
++			      p->rx_cookie != cookie || p->rx_mark != skb->mark))
++			p->conflict = true;
++		p->rx_label = ip6_flowinfo(ip);
++		p->rx_mark = skb->mark;
++		p->rx_cookie = cookie;
++		p->rx = true;
++	} else if (!p->tx) {
++		p->tx = true;
++		p->tx_mark = skb->mark;
++		p->tx_cookie = cookie;
+ 		p->flow.flowlabel = ip6_flowinfo(ip);
+ 		ether_addr_copy(p->client_mac, eth_hdr(skb)->h_source);
+-		complete(&p->seen);
+-	}
++	} else if (!ether_addr_equal(p->client_mac, eth_hdr(skb)->h_source) ||
++		   p->tx_cookie != cookie || p->tx_mark != skb->mark ||
++		   p->flow.flowlabel != ip6_flowinfo(ip)) {
++		p->conflict = true;
++	}
++	if (p->conflict || (p->tx && p->rx))
++		complete_all(&p->seen);
++	spin_unlock_bh(&p->lock);
+ 	return NF_ACCEPT;
+ }
+ 
+@@ -896,8 +973,7 @@
+ }
+ 
+ /* Called under RTNL. Never retain a module-owned pointer across unlock. */
+-static int mtk_6rd_path(struct mtk_eth *eth, struct mtk_6rd_probe *p,
+-			struct mtk_foe_entry *out)
++static int mtk_6rd_path(struct mtk_eth *eth, struct mtk_6rd_probe *p)
+ {
+ 	struct net_device *lan = __dev_get_by_name(&init_net, "br-lan");
+ 	struct net_device *sit = __dev_get_by_name(&init_net, "6in4-henet");
+@@ -910,7 +986,7 @@
+ 	struct dst_entry *dst;
+ 	struct flowi4 fl4;
+ 	struct rtable *rt;
+-	u8 src[ETH_ALEN], mac[ETH_ALEN];
++	u8 mac[ETH_ALEN];
+ 	__be32 gw;
+ 	int err, wed;
+ 
+@@ -924,7 +1000,8 @@
+ 	    wan->mtu != 1500 || !is_valid_ether_addr(wan->dev_addr))
+ 		return -ENODEV;
+ 	dp = dsa_port_from_netdev(wan);
+-	if (IS_ERR_OR_NULL(dp) || dp->index || !dp->cpu_dp ||
++	if (IS_ERR_OR_NULL(dp) || dp->index || !dp->cpu_dp || dp->cpu_port_in_lag ||
++	    !dp->cpu_dp->tag_ops || dp->cpu_dp->ds != dp->ds ||
+ 	    dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MTK ||
+ 	    !of_device_is_compatible(dp->ds->dev->of_node, "airoha,an8855-switch") ||
+ 	    dsa_port_to_conduit(dp) != eth->netdev[0])
+@@ -935,25 +1012,53 @@
+ 	rcu_read_lock();
+ 	err = dev_fill_forward_path(lan, mac, &stack);
+ 	rcu_read_unlock();
+-	if (err || stack.num_paths != 2 || stack.path[0].type != DEV_PATH_BRIDGE ||
+-	    stack.path[1].type != DEV_PATH_MTK_WDMA || stack.path[1].mtk_wdma.wdma_idx > 1)
++	if (err || stack.num_paths < 2 || stack.path[0].type != DEV_PATH_BRIDGE ||
++	    stack.path[0].dev != lan)
++		return -ENODEV;
++	if (stack.num_paths == 2 && stack.path[1].type == DEV_PATH_MTK_WDMA &&
++	    stack.path[1].mtk_wdma.wdma_idx <= 1) {
++		wed = stack.path[1].mtk_wdma.wdma_idx;
++	} else if (stack.num_paths == 3 && stack.path[1].type == DEV_PATH_DSA &&
++		   stack.path[0].bridge.vlan_mode == DEV_PATH_BR_VLAN_KEEP &&
++		   stack.path[1].dsa.port == 1 && stack.path[1].dsa.proto == DSA_TAG_PROTO_MTK &&
++		   stack.path[2].type == DEV_PATH_ETHERNET && stack.path[2].dev == eth->netdev[0]) {
++		struct net_device *wire = __dev_get_by_name(&init_net, "lan2");
++		struct dsa_port *lp;
++
++		if (!mtk_6rd_up(wire) || stack.path[1].dev != wire ||
++		    netdev_master_upper_dev_get(wire) != lan)
++			return -ENODEV;
++		lp = dsa_port_from_netdev(wire);
++		if (IS_ERR_OR_NULL(lp) || lp->index != 1 || lp->ds != dp->ds ||
++		    lp->cpu_dp != dp->cpu_dp || lp->cpu_port_in_lag)
++			return -ENODEV;
++		wed = MTK_6RD_WIRED;
++	} else {
+ 		return -ENODEV;
+-	wed = stack.path[1].mtk_wdma.wdma_idx;
++	}
+ 
+ 	if (sit->type != ARPHRD_SIT || !(sit->flags & IFF_POINTOPOINT) ||
+ 	    (sit->priv_flags & IFF_ISATAP) || sit->mtu != 1480 || !sit->rtnl_link_ops ||
++	    !sit->rtnl_link_ops->kind ||
+ 	    strcmp(sit->rtnl_link_ops->kind, "sit") ||
+ 	    sit->rtnl_link_ops->priv_size != sizeof(*tun))
+ 		return -EOPNOTSUPP;
+ 	tun = netdev_priv(sit);
+ 	if (tun->dev != sit || tun->net != &init_net || tun->fwmark || tun->collect_md ||
+ 	    tun->encap.type || tun->hlen || tun->ignore_df ||
+-	    (tun->parms.link && tun->parms.link != wan->ifindex) ||
++	    (tun->parms.link != wan->ifindex && (tun->parms.link || !mtk_6rd_he(&f))) ||
+ 	    tun->parms.iph.version != 4 || tun->parms.iph.ihl != 5 ||
+ 	    tun->parms.iph.protocol != IPPROTO_IPV6 || tun->parms.iph.tos ||
+ 	    tun->parms.iph.ttl != 64 || tun->parms.iph.frag_off != htons(IP_DF) ||
+-	    tun->parms.iph.saddr != p->local || tun->parms.iph.daddr != p->peer)
++	    !tun->parms.iph.saddr || !tun->parms.iph.daddr ||
++	    tun->parms.iph.saddr == tun->parms.iph.daddr)
++		return -EOPNOTSUPP;
++	if (mtk_6rd_he(&f)) {
++		p->local = tun->parms.iph.saddr;
++		p->peer = tun->parms.iph.daddr;
++	} else if (tun->parms.iph.saddr != p->local || tun->parms.iph.daddr != p->peer) {
+ 		return -EOPNOTSUPP;
++	}
+ 	in = __in_dev_get_rtnl(wan);
+ 	if (!in || inet_confirm_addr(&init_net, in, 0, p->local, RT_SCOPE_UNIVERSE) != p->local)
+ 		return -EADDRNOTAVAIL;
+@@ -981,183 +1086,238 @@
+ 	err = -EHOSTUNREACH;
+ 	if (!gw || !mtk_6rd_neigh(&arp_tbl, wan, &gw, mac))
+ 		goto put;
+-	ether_addr_copy(src, wan->dev_addr);
+-	err = mtk_6rd_build(eth, out, p, src, mac);
++	err = 0;
+ put:
+ 	ip_rt_put(rt);
+ 	return err ? err : wed;
+ }
+ 
+-/* The timer also runs if the writing thread is stopped. The writer owns
+- * the timer and the conntrack reference until after synchronous deletion.
+- * No long-held RTNL and no asynchronous callbacks after write returns.
++/* Scan each key on BOTH engines. In this isolated fixture require empty
++ * siblings, including the other engine. Fail closed even on collisions.
++ * IB1 and the key are sampled twice; ppe_lock excludes SW, not PPE DMA.
+  */
+-struct mtk_6rd_lease {
+-	struct timer_list timer;
+-	struct mtk_ppe *ppe;
+-	struct completion done;
+-	int result;
++struct mtk_6rd_hit {
++	u32 ib1;
++	u16 slot;
++	const char *failure;
++	bool conflict, changed;
+ };
+ 
+-static struct mtk_6rd_lease *mtk_6rd_owner; /* protected by ppe_lock */
+-
+-static bool mtk_6rd_owned(struct mtk_ppe *ppe)
++static bool ppe57_miss(struct mtk_6rd_hit *hit, const char *why)
+ {
+-	struct mtk_foe_entry *hw = mtk_foe_get_entry(ppe, ppe->lab_slot[0]);
+-	u32 ib1 = READ_ONCE(hw->ib1);
+-
+-	dma_rmb();
+-	return FIELD_GET(MTK_FOE_IB1_STATE, ib1) >= MTK_FOE_STATE_BIND &&
+-	       !((ib1 ^ ppe->lab_entry[0].ib1) & (MTK_FOE_IB1_STATIC | MTK_FOE_IB1_UDP |
+-		  MTK_FOE_IB1_PACKET_TYPE_V2 | MTK_FOE_IB1_BIND_TUNNEL_DECAP_V2 | MTK_6RD_SP_V2)) &&
+-	       !memcmp(hw->data, ppe->lab_entry[0].data,
+-		       offsetof(struct mtk_foe_ipv6_6rd, hdr_csum));
++	hit->failure = why;
++	return false;
+ }
+ 
+-static void mtk_6rd_clear(struct mtk_6rd_lease *lease, int reason)
++static bool mtk_6rd_lookup(struct mtk_eth *eth, struct mtk_foe_entry *key,
++			   int engine, u32 sp, struct mtk_6rd_hit *hit)
+ {
+-	struct mtk_ppe *ppe = lease->ppe;
+-	struct mtk_foe_entry *hw;
++	u32 base = mtk_ppe_hash_entry(eth, key);
++	bool tunnel = mtk_get_ib1_pkt_type(eth, key->ib1) == MTK_PPE_PKT_TYPE_IPV6_6RD;
++	int i, j;
+ 
+ 	lockdep_assert_held(&ppe_lock);
+-	if (!ppe->lab_active)
+-		return;
+-	hw = mtk_foe_get_entry(ppe, ppe->lab_slot[0]);
+-	if (mtk_6rd_owned(ppe))
+-		WRITE_ONCE(hw->ib1, 0);
+-	else
+-		reason = -ESTALE;
+-	dma_wmb();
+-	mtk_ppe_cache_clear(ppe);
+-	if (mtk_6rd_owned(ppe)) {
+-		dev_err(ppe->dev, "PPE3 TX binding did not clear; trials disabled\n");
+-		ppe->lab_ready = false;
+-		reason = -EIO;
++	hit->conflict = false;
++	hit->changed = false;
++	hit->failure = NULL;
++	if (base > MTK_PPE_ENTRIES - 4 || (base & 3))
++		return ppe57_miss(hit, "hash");
++	hit->ib1 = 0;
++	for (j = 0; j < 2; j++) {
++		struct mtk_ppe *ppe = eth->ppe[j];
++
++		if (!ppe || ppe->eth != eth || !ppe->lab_ready || ppe->lab_busy ||
++		    ppe->lab_active || !ppe->foe_table || !ppe->foe_flow)
++			return ppe57_miss(hit, "ppe_state");
++		if (!hlist_empty(&ppe->foe_flow[base / 4])) {
++			hit->conflict = true;
++			return ppe57_miss(hit, "tc_owner");
++		}
++		for (i = base; i < base + 4; i++) {
++			const struct mtk_foe_entry *hw = mtk_foe_get_entry(ppe, i);
++			u32 ib1 = READ_ONCE(hw->ib1);
++			int k;
++
++			if (!ib1)
++				continue;
++			if (hit->ib1 || j != engine) {
++				hit->conflict = true;
++				return ppe57_miss(hit, "sibling_or_engine");
++			}
++			if (ib1 & (MTK_FOE_IB1_STATIC | MTK_FOE_IB1_UDP | GENMASK(22, 20)))
++				return ppe57_miss(hit, "flags");
++			if (FIELD_GET(MTK_FOE_IB1_STATE, ib1) != MTK_FOE_STATE_UNBIND)
++				return ppe57_miss(hit, "state");
++			if (FIELD_GET(MTK_6RD_SP_V2, ib1) != sp)
++				return ppe57_miss(hit, "source_port");
++			if ((ib1 & MTK_FOE_IB1_PACKET_TYPE_V2) != key->ib1)
++				return ppe57_miss(hit, "type");
++			if (__mtk_foe_entry_idle_time(ppe, ib1) >= 3)
++				return ppe57_miss(hit, "age");
++			/* W1..9: inner tuple. RX also needs W10..11: peer -> local. */
++			dma_rmb();
++			for (k = 0; k < (tunnel ? 11 : 9); k++)
++				if (READ_ONCE(hw->data[k]) != key->data[k])
++					return ppe57_miss(hit, k < 9 ? "inner_tuple" :
++							  "outer_tuple");
++			dma_rmb();
++			if (READ_ONCE(hw->ib1) != ib1) {
++				hit->changed = true;
++				return ppe57_miss(hit, "dma_reread");
++			}
++			hit->ib1 = ib1;
++			hit->slot = i;
++		}
+ 	}
+-	ppe->lab_active = false;
+-	lease->result = reason;
+-	complete(&lease->done);
++	return hit->ib1 != 0 || ppe57_miss(hit, "empty");
+ }
+ 
+-static void mtk_6rd_timeout(struct timer_list *timer)
++static bool mtk_6rd_pair(struct mtk_eth *eth, struct mtk_6rd_probe *p, int wed)
+ {
+-	struct mtk_6rd_lease *lease = from_timer(lease, timer, timer);
++	struct mtk_foe_entry tx = {}, rx = {};
++	struct mtk_6rd_hit first[2], last[2];
++	struct flowi6 *f = &p->flow;
++	u32 sp;
+ 
+-	spin_lock_bh(&ppe_lock);
+-	mtk_6rd_clear(lease, 0);
+-	spin_unlock_bh(&ppe_lock);
++	lockdep_assert_held(&ppe_lock);
++	if (!p->tx || !p->rx || p->conflict || !p->ct || wed < 0 || wed > MTK_6RD_WIRED ||
++	    eth->soc->version != 2 || eth->soc->hash_offset != 4 || eth->soc->ppe_num != 2 ||
++	    eth->soc->foe_entry_size != MTK_FOE_ENTRY_V2_SIZE ||
++	    eth->ppe[0] == eth->ppe[1] || test_bit(MTK_RESETTING, &eth->state) ||
++	    !mtk_6rd_established(p->ct, f))
++		return false;
++	if (wed == MTK_6RD_WIRED) {
++		sp = PSE_GDM1_PORT;
++		wed = 0;
++	} else {
++		sp = PSE_WDMA0_PORT + wed;
++	}
++	tx.ib1 = FIELD_PREP(MTK_FOE_IB1_PACKET_TYPE_V2, MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T);
++	rx.ib1 = FIELD_PREP(MTK_FOE_IB1_PACKET_TYPE_V2, MTK_PPE_PKT_TYPE_IPV6_6RD);
++	if (mtk_foe_entry_set_ipv6_tuple(eth, &tx, f->saddr.s6_addr32, f->fl6_sport,
++					 f->daddr.s6_addr32, f->fl6_dport) ||
++	    mtk_foe_entry_set_ipv6_tuple(eth, &rx, f->daddr.s6_addr32, f->fl6_dport,
++					 f->saddr.s6_addr32, f->fl6_sport))
++		return false;
++	rx.ipv6_6rd.tunnel_src_ip = ntohl(p->peer);
++	rx.ipv6_6rd.tunnel_dest_ip = ntohl(p->local);
++	if (!mtk_6rd_lookup(eth, &tx, wed, sp, &first[0]) ||
++	    !mtk_6rd_lookup(eth, &rx, 0, PSE_GDM1_PORT, &first[1]))
++		return false;
++	dma_rmb();
++	return mtk_6rd_lookup(eth, &tx, wed, sp, &last[0]) &&
++	       mtk_6rd_lookup(eth, &rx, 0, PSE_GDM1_PORT, &last[1]) &&
++	       first[0].slot == last[0].slot && first[0].ib1 == last[0].ib1 &&
++	       first[1].slot == last[1].slot && first[1].ib1 == last[1].ib1 &&
++	       !test_bit(MTK_RESETTING, &eth->state) && mtk_6rd_established(p->ct, f);
+ }
+ 
+ static void mtk_6rd_disable(struct mtk_ppe *ppe)
+ {
+ 	spin_lock_bh(&ppe_lock);
++	ppe53_cancel_locked(ppe->eth, -ESHUTDOWN);
+ 	ppe->lab_ready = false;
+-	if (mtk_6rd_owner && mtk_6rd_owner->ppe->eth == ppe->eth)
+-		mtk_6rd_clear(mtk_6rd_owner, -ECANCELED);
+ 	spin_unlock_bh(&ppe_lock);
+ }
+ 
+-static int mtk_6rd_run(struct mtk_eth *eth, struct mtk_6rd_probe *p)
++/* Do not unregister a netfilter hook after each sample: this can flush
++ * queued packets. Install lazily, then only publish a probe during a wait.
++ */
++struct mtk_6rd_tap {
++	struct nf_hook_ops hook;
++	struct mtk_6rd_probe __rcu *probe;
++};
++
++static unsigned int mtk_6rd_tap_skb(void *priv, struct sk_buff *skb,
++				    const struct nf_hook_state *state)
+ {
+-	struct mtk_6rd_lease lease = {};
+-	struct mtk_foe_entry entry, check;
+-	struct mtk_ppe *ppe;
+-	int wed, slot, ret;
++	struct mtk_6rd_tap *tap = priv;
++	struct mtk_6rd_probe *probe = rcu_dereference(tap->probe);
+ 
+-	if (!rtnl_trylock())
+-		return -EBUSY;
+-	wed = mtk_6rd_path(eth, p, &entry);
+-	if (wed < 0) {
+-		rtnl_unlock();
+-		return wed;
+-	}
+-	ppe = eth->ppe[wed];
+-	lease.ppe = ppe;
+-	init_completion(&lease.done);
+-	timer_setup_on_stack(&lease.timer, mtk_6rd_timeout, 0);
+-	spin_lock_bh(&ppe_lock);
+-	ret = mtk_6rd_slot(eth, &entry, wed);
+-	if (ret < 0)
+-		goto unlock;
+-	slot = ret;
+-	ret = -EAGAIN;
+-	if (!mtk_6rd_established(p->ct) || signal_pending(current) ||
+-	    mtk_6rd_slot(eth, &entry, wed) != slot)
+-		goto unlock;
+-	mtk_6rd_owner = &lease;
+-	ppe->lab_slot[0] = slot;
+-	ppe->lab_active = true;
+-	ppe->lab_entry[0] = entry;
+-	if (ppe->accounting)
+-		ppe->lab_entry[0].ipv6_6rd.ib2 |= MTK_FOE_IB2_MIB_CNT_V2;
+-	mod_timer(&lease.timer, jiffies + MTK_6RD_LEASE);
+-	__mtk_foe_entry_commit(ppe, &ppe->lab_entry[0], slot);
+-	if (!mtk_6rd_owned(ppe))
+-		mtk_6rd_clear(&lease, -EIO);
+-	ret = 0;
+-unlock:
+-	spin_unlock_bh(&ppe_lock);
+-	rtnl_unlock();
+-	if (!ret) {
+-		for (;;) {
+-			ret = wait_for_completion_interruptible_timeout(&lease.done, msecs_to_jiffies(100));
+-			if (ret) {
+-				ret = ret < 0 ? -EINTR : 0;
+-				break;
+-			}
+-			ret = -ECONNABORTED;
+-			if (!mtk_6rd_established(p->ct))
+-				break;
+-			ret = -EWOULDBLOCK;
+-			if (!rtnl_trylock())
+-				break;
+-			ret = mtk_6rd_path(eth, p, &check);
+-			if (ret >= 0)
+-				ret = ret != wed || memcmp(check.data, entry.data,
+-							   sizeof(entry.data)) ? -ENETRESET : 0;
+-			rtnl_unlock();
+-			if (ret)
+-				break;
+-		}
+-		spin_lock_bh(&ppe_lock);
+-		mtk_6rd_clear(&lease, ret);
+-		mtk_6rd_owner = NULL;
+-		ret = lease.result;
+-		spin_unlock_bh(&ppe_lock);
+-	}
+-	timer_delete_sync(&lease.timer);
+-	destroy_timer_on_stack(&lease.timer);
+-	return ret;
++	return probe ? mtk_6rd_observe(probe, skb, state) : NF_ACCEPT;
++}
++
++static void mtk_6rd_detach(void *data)
++{
++	struct mtk_6rd_tap *tap = data;
++
++	nf_unregister_net_hook(&init_net, &tap->hook);
++	synchronize_net();
+ }
+ 
+-int mtk_ppe_6rd_trial(struct mtk_ppe *ppe, const struct in6_addr *client,
+-		      __be32 local, __be32 peer)
++static int mtk_6rd_attach(struct mtk_ppe *ppe)
+ {
+-	struct mtk_6rd_probe probe = { .local = local, .peer = peer };
+-	struct nf_hook_ops hook = {
+-		.hook = mtk_6rd_observe, .priv = &probe, .pf = NFPROTO_IPV6,
+-		.hooknum = NF_INET_POST_ROUTING, .priority = NF_IP6_PRI_LAST,
+-	};
+-	int ret = -EBUSY;
++	struct mtk_6rd_tap *tap;
++	int err;
++
++	if (ppe->pair_tap)
++		return 0;
++	tap = devm_kzalloc(ppe->dev, sizeof(*tap), GFP_KERNEL);
++	if (!tap)
++		return -ENOMEM;
++	tap->hook.hook = mtk_6rd_tap_skb;
++	tap->hook.priv = tap;
++	tap->hook.pf = NFPROTO_IPV6;
++	tap->hook.hooknum = NF_INET_POST_ROUTING;
++	tap->hook.priority = NF_IP6_PRI_LAST;
++	err = nf_register_net_hook(&init_net, &tap->hook);
++	if (err)
++		goto free;
++	err = devm_add_action_or_reset(ppe->dev, mtk_6rd_detach, tap);
++	if (err)
++		goto free;
++	ppe->pair_tap = tap;
++	return 0;
++free:
++	devm_kfree(ppe->dev, tap);
++	return err;
++}
+ 
+-	/* The common parent device serializes writers and excludes unbind. */
++int mtk_ppe_6rd_sample(struct mtk_ppe *ppe)
++{
++	struct mtk_6rd_probe probe = {};
++	int ret = -EBUSY, wed;
++
++	/* The common parent device serializes samples and excludes unbind. */
+ 	if (!device_trylock(ppe->dev))
+ 		return -EBUSY;
+-	if (!device_is_bound(ppe->dev) || ppe != ppe->eth->ppe[0] ||
+-	    !ppe->eth->ppe[1] || client->s6_addr32[0] != htonl(0x20010470))
++	if (!device_is_bound(ppe->dev) || ppe != ppe->eth->ppe[0] || !ppe->eth->ppe[1])
+ 		goto out;
+-	mtk_6rd_flow(&probe.flow, client);
++	mtk_6rd_flow(&probe);
++	spin_lock_init(&probe.lock);
+ 	init_completion(&probe.seen);
+-	ret = nf_register_net_hook(&init_net, &hook);
++	ret = mtk_6rd_attach(ppe);
+ 	if (ret)
+ 		goto out;
++	rcu_assign_pointer(ppe->pair_tap->probe, &probe);
+ 	ret = wait_for_completion_interruptible_timeout(&probe.seen, HZ);
+-	nf_unregister_net_hook(&init_net, &hook);
++	RCU_INIT_POINTER(ppe->pair_tap->probe, NULL);
+ 	synchronize_net();
+-	if (ret > 0)
+-		ret = mtk_6rd_run(ppe->eth, &probe);
++	if (ret < 0)
++		goto put;
++	if (!ret || probe.conflict) {
++		atomic64_inc(&ppe->pair_miss);
++		goto done;
++	}
++	if (!rtnl_trylock()) {
++		ret = -EBUSY;
++		goto put;
++	}
++	wed = mtk_6rd_path(ppe->eth, &probe);
++	spin_lock_bh(&ppe_lock);
++	if (wed < 0)
++		atomic64_inc(&ppe->pair_path);
++	else if (mtk_6rd_pair(ppe->eth, &probe, wed))
++		atomic64_inc(&ppe->pair_candidate);
+ 	else
+-		ret = ret ? -EINTR : -ETIMEDOUT;
++		atomic64_inc(&ppe->pair_reject);
++	spin_unlock_bh(&ppe_lock);
++	rtnl_unlock();
++done:
++	ret = 0;
++put:
++	if (probe.syn_ct)
++		nf_conntrack_put(&probe.syn_ct->ct_general);
+ 	if (probe.ct)
+ 		nf_conntrack_put(&probe.ct->ct_general);
+ out:
+@@ -1173,6 +1333,10 @@
+ 	spin_unlock_bh(&ppe_lock);
+ }
+ 
++#include "glue.inc"
++#include "ppe53_engine.inc"
++#include "ppe55_sysfs.inc"
++
+ static int
+ mtk_foe_entry_commit_l2(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
+ {
+@@ -1204,9 +1368,6 @@
+ 	hash = mtk_ppe_hash_entry(ppe->eth, &entry->data);
+ 	entry->hash = 0xffff;
+ 	spin_lock_bh(&ppe_lock);
+-	if (mtk_6rd_owner && mtk_6rd_owner->ppe->eth == ppe->eth &&
+-	    hash / soc->hash_offset == mtk_6rd_owner->ppe->lab_slot[0] / soc->hash_offset)
+-		mtk_6rd_clear(mtk_6rd_owner, -EBUSY);
+ 	hlist_add_head(&entry->list, &ppe->foe_flow[hash / soc->hash_offset]);
+ 	spin_unlock_bh(&ppe_lock);
+ 
+@@ -1251,7 +1412,7 @@
+ 
+ 	*mtk_foe_entry_ib2(ppe->eth, &flow_info->data) = entry->data.bridge.ib2;
+ 
+-	__mtk_foe_entry_commit(ppe, &flow_info->data, hash);
++	__mtk_foe_entry_commit(ppe, &flow_info->data, hash, false);
+ }
+ 
+ void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash)
+@@ -1270,11 +1431,8 @@
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
+-	if (mtk_6rd_owner && mtk_6rd_owner->ppe->eth == ppe->eth &&
+-	    mtk_6rd_owner->ppe->lab_active &&
+-	    hash / soc->hash_offset == mtk_6rd_owner->ppe->lab_slot[0] / soc->hash_offset)
+-		goto out;
+-	if (FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) == MTK_FOE_STATE_BIND)
++	if (ppe54_reserved(ppe, hash) ||
++	    FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1) == MTK_FOE_STATE_BIND)
+ 		goto out;
+ 
+ 	entry_len = mtk_flow_entry_match_len(ppe->eth, hwe);
+@@ -1289,7 +1447,7 @@
+ 		}
+ 
+ 		entry->hash = hash;
+-		__mtk_foe_entry_commit(ppe, &entry->data, hash);
++		__mtk_foe_entry_commit(ppe, &entry->data, hash, false);
+ 		found = true;
+ 	}
+ 
+@@ -1436,6 +1594,7 @@
+ 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
+ 		if (!eth->ppe[i])
+ 			return;
++		mtk_6rd_disable(eth->ppe[i]);
+ 		rhashtable_destroy(&eth->ppe[i]->l2_flows);
+ 	}
+ }
+@@ -1470,6 +1629,7 @@
+ 	if (!ppe)
+ 		return;
+ 
++	ppe53_engine_revoke(ppe->eth, -ESTALE);
+ 	/* The PPE checks output frame size against per-tag-layer MTU limits,
+ 	 * treating PPPoE and DSA tags just like 802.1Q VLAN tags. The Linux
+ 	 * device MTU already accounts for PPPoE (PPPOE_SES_HLEN) and DSA tag
+@@ -1499,6 +1659,7 @@
+ 	if (!ppe)
+ 		return;
+ 
++	mtk_6rd_disable(ppe);
+ 	mtk_ppe_init_foe_table(ppe);
+ 	ppe_w32(ppe, MTK_PPE_TB_BASE, ppe->foe_phys);
+ 
+@@ -1591,6 +1752,10 @@
+ 			MTK_PPE_MIB_CFG_RD_CLR);
+ 	}
+ 	spin_lock_bh(&ppe_lock);
++	if (ppe == ppe->eth->ppe[0])
++		ppe53_quarantine &= ~BIT(0);
++	else if (ppe == ppe->eth->ppe[1])
++		ppe53_quarantine &= ~BIT(1);
+ 	ppe->lab_ready = true;
+ 	spin_unlock_bh(&ppe_lock);
+ }
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+@@ -577,6 +577,94 @@
+ 	.release = single_release,
+ };
+ 
++/* One blocking sample per explicit command; reading never arms a hook. */
++static int pair6rd_show(struct seq_file *m, void *unused)
++{
++	struct mtk_ppe *ppe = m->private;
++
++	seq_printf(m, "miss %lld\npath_reject %lld\npair_reject %lld\ncandidate %lld\n",
++		   atomic64_read(&ppe->pair_miss), atomic64_read(&ppe->pair_path),
++		   atomic64_read(&ppe->pair_reject), atomic64_read(&ppe->pair_candidate));
++	return 0;
++}
++
++static int pair6rd_open(struct inode *inode, struct file *file)
++{
++	if (!online43_allowed())
++		return -EPERM;
++	return single_open(file, pair6rd_show, inode->i_private);
++}
++
++static ssize_t pair6rd_write(struct file *file, const char __user *buf,
++			     size_t count, loff_t *pos)
++{
++	struct seq_file *m = file->private_data;
++	char cmd[2];
++	int ret;
++
++	if (!online43_allowed())
++		return -EPERM;
++	if (*pos || count != sizeof(cmd))
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, sizeof(cmd)))
++		return -EFAULT;
++	if (cmd[0] != '1' || cmd[1] != '\n')
++		return -EINVAL;
++	ret = mtk_ppe_6rd_sample(m->private);
++	if (ret)
++		return ret;
++	return count;
++}
++
++static const struct file_operations pair6rd_fops = {
++	.owner = THIS_MODULE,
++	.open = pair6rd_open,
++	.read = online43_read,
++	.write = pair6rd_write,
++	.release = single_release,
++};
++
++static int ppe53_show(struct seq_file *m, void *unused)
++{
++	ppe53_status(m);
++	return 0;
++}
++
++static int ppe53_open(struct inode *inode, struct file *file)
++{
++	if (!online43_allowed())
++		return -EPERM;
++	return single_open(file, ppe53_show, inode->i_private);
++}
++
++static ssize_t ppe53_write(struct file *file, const char __user *buf,
++			   size_t count, loff_t *pos)
++{
++	struct seq_file *m = file->private_data;
++	char cmd[5];
++	int err;
++
++	if (!online43_allowed())
++		return -EPERM;
++	if (*pos || count < 3 || count > sizeof(cmd))
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, count))
++		return -EFAULT;
++	err = ppe53_command(m->private, cmd, count);
++	if (err)
++		return err;
++	*pos += count;
++	return count;
++}
++
++static const struct file_operations ppe53_fops = {
++	.owner = THIS_MODULE,
++	.open = ppe53_open,
++	.read = online43_read,
++	.write = ppe53_write,
++	.release = single_release,
++};
++
+ static void mtk_6rd_remove(void *dir)
+ {
+ 	debugfs_remove_recursive(dir);
+@@ -593,15 +681,20 @@
+ 		return -ENODEV;
+ 	if (devm_add_action_or_reset(ppe->dev, mtk_6rd_remove, root))
+ 		return -ENOMEM;
+-	if (index == 1 && ppe->eth->soc->version == 2 &&
++	if (ppe->eth->soc->version == 2 &&
+ 	    ppe->eth->soc->ppe_num == 2 && ppe->eth->soc->hash_offset == 4 &&
+ 	    of_device_is_compatible(ppe->dev->of_node, "mediatek,mt7981-eth") &&
+ 	    ppe->eth->soc->foe_entry_size == MTK_FOE_ENTRY_V2_SIZE &&
+ 	    of_machine_is_compatible("xiaomi,mi-router-ax3000t-ubootmod")) {
+-		debugfs_create_file("online42", 0400, root, ppe, &online42_fops);
+-		spin_lock_init(&ppe->eth->online43.lock);
+-		debugfs_create_file("online43_tx", 0600, root, &ppe->eth->online43,
+-				    &online43_fops);
++		if (!index) {
++			debugfs_create_file("pair6rd", 0600, root, ppe, &pair6rd_fops);
++			debugfs_create_file("ppe53", 0600, root, ppe, &ppe53_fops);
++		} else if (index == 1) {
++			debugfs_create_file("online42", 0400, root, ppe, &online42_fops);
++			spin_lock_init(&ppe->eth->online43.lock);
++			debugfs_create_file("online43_tx", 0600, root, &ppe->eth->online43,
++					    &online43_fops);
++		}
+ 	}
+ 	debugfs_create_file("entries", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_bind_fops);
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -11,6 +11,7 @@
+ #include <net/pkt_cls.h>
+ #include <net/dsa.h>
+ #include "mtk_eth_soc.h"
++#include "ppe53_engine.h"
+ #include "mtk_wed.h"
+ 
+ struct mtk_flow_data {
+@@ -561,6 +562,26 @@
+ 
+ static DEFINE_MUTEX(mtk_flow_offload_mutex);
+ 
++bool ppe53_tc_trylock(void)
++{
++	return mutex_trylock(&mtk_flow_offload_mutex);
++}
++
++void ppe53_tc_unlock(void)
++{
++	mutex_unlock(&mtk_flow_offload_mutex);
++}
++
++/* LAB-ONLY (ppe56): admission is open only while a per-boot arm request is
++ * active. ppe56_lab_armed clears on reboot and on 'off' (see glue.inc).
++ */
++int ppe56_lab_armed;
++
++int ppe53_engine_interlock(void)
++{
++	return READ_ONCE(ppe56_lab_armed) ? 0 : -EOPNOTSUPP;
++}
++
+ int mtk_flow_offload_cmd(struct mtk_eth *eth, struct flow_cls_offload *cls,
+ 			 int ppe_index)
+ {
+diff --git a/drivers/net/ethernet/mediatek/mtk_wed.c b/drivers/net/ethernet/mediatek/mtk_wed.c
+--- a/drivers/net/ethernet/mediatek/mtk_wed.c
++++ b/drivers/net/ethernet/mediatek/mtk_wed.c
+@@ -17,6 +17,7 @@
+ #include <net/flow_offload.h>
+ #include <net/pkt_cls.h>
+ #include "mtk_eth_soc.h"
++#include "ppe53_engine.h"
+ #include "mtk_wed.h"
+ #include "mtk_ppe.h"
+ #include "mtk_wed_wo.h"
+@@ -51,6 +52,15 @@
+ static struct mtk_wed_hw *hw_list[3];
+ static DEFINE_MUTEX(hw_lock);
+ 
++/* The generic running bit is not cleared on stop in this driver. */
++static bool ppe53_wed_ready[ARRAY_SIZE(hw_list)];
++
++static void ppe53_wed_down(struct mtk_wed_device *dev)
++{
++	WRITE_ONCE(ppe53_wed_ready[dev->hw->index], false);
++	ppe53_engine_revoke(dev->hw->eth, -ESHUTDOWN);
++}
++
+ struct mtk_wed_flow_block_priv {
+ 	struct mtk_wed_hw *hw;
+ 	struct net_device *dev;
+@@ -460,6 +470,7 @@
+ 		if (!dev || !dev->wlan.reset)
+ 			continue;
+ 
++		ppe53_wed_down(dev);
+ 		/* reset callback blocks until WLAN reset is completed */
+ 		err = dev->wlan.reset(dev);
+ 		if (err)
+@@ -1081,6 +1092,7 @@
+ static void
+ mtk_wed_stop(struct mtk_wed_device *dev)
+ {
++	ppe53_wed_down(dev);
+ 	mtk_wed_dma_disable(dev);
+ 	mtk_wed_set_ext_int(dev, false);
+ 
+@@ -1758,6 +1770,8 @@
+ 	u32 val;
+ 	int i;
+ 
++	ppe53_wed_down(dev);
++
+ 	for (i = 0; i < ARRAY_SIZE(dev->tx_ring); i++) {
+ 		if (!dev->tx_ring[i].desc)
+ 			continue;
+@@ -2358,6 +2372,8 @@
+ {
+ 	int i;
+ 
++	ppe53_wed_down(dev);
++
+ 	if (mtk_wed_get_rx_capa(dev) && mtk_wed_rx_buffer_alloc(dev))
+ 		return;
+ 
+@@ -2412,6 +2428,8 @@
+ 
+ 	mtk_wed_dma_enable(dev);
+ 	dev->running = true;
++	/* Publish initialized rings to the lease acquisition path. */
++	smp_store_release(&ppe53_wed_ready[dev->hw->index], true);
+ }
+ 
+ static int
+@@ -2652,6 +2670,57 @@
+ 	wed_w32(dev, MTK_WED_INT_MASK, mask);
+ }
+ 
++/* Keep hw_lock until put: detach cannot replace wed_dev underneath a
++ * reference. Stop and DMA reset do not take hw_lock; they cancel the
++ * reservation under ppe_lock before touching the rings. No IRQ path puts.
++ */
++int ppe53_wed_get(struct mtk_eth *eth, unsigned int index)
++{
++	struct mtk_wed_device *dev;
++	struct mtk_wed_hw *hw;
++	int err = -ENODEV;
++
++	if (index > 1 || !mutex_trylock(&hw_lock))
++		return -EBUSY;
++	hw = hw_list[index];
++	/* Pair with release at the end of mtk_wed_start(). */
++	if (!smp_load_acquire(&ppe53_wed_ready[index]) || !hw || hw->eth != eth ||
++	    hw->index != index || hw->num_flows || !mtk_wed_is_v2(hw))
++		goto fail;
++	dev = hw->wed_dev;
++	if (!dev || dev->hw != hw || !dev->running || !dev->wlan.offload_enable ||
++	    !dev->wlan.offload_disable)
++		goto fail;
++	/* mt76 can return positive on timeout after changing token_size. */
++	err = dev->wlan.offload_enable(dev);
++	if (err || !READ_ONCE(ppe53_wed_ready[index])) {
++		dev->wlan.offload_disable(dev);
++		if (err >= 0)
++			err = err ? -ETIMEDOUT : -ESHUTDOWN;
++		goto fail;
++	}
++	hw->num_flows++;
++	mtk_wed_set_ext_int(dev, true);
++	return 0;
++fail:
++	mutex_unlock(&hw_lock);
++	return err;
++}
++
++void ppe53_wed_put(struct mtk_eth *eth, unsigned int index)
++{
++	struct mtk_wed_hw *hw = hw_list[index];
++
++	lockdep_assert_held(&hw_lock);
++	if (!WARN_ON_ONCE(hw->eth != eth || hw->num_flows != 1)) {
++		hw->num_flows--;
++		hw->wed_dev->wlan.offload_disable(hw->wed_dev);
++		if (READ_ONCE(ppe53_wed_ready[index]))
++			mtk_wed_set_ext_int(hw->wed_dev, true);
++	}
++	mutex_unlock(&hw_lock);
++}
++
+ int mtk_wed_flow_add(int index)
+ {
+ 	struct mtk_wed_hw *hw = hw_list[index];
+@@ -2913,6 +2982,7 @@
+ {
+ 	int i;
+ 
++	ppe53_engine_revoke(NULL, -ESHUTDOWN);
+ 	rcu_assign_pointer(mtk_soc_wed_ops, NULL);
+ 
+ 	synchronize_rcu();
+diff --git a/drivers/net/ethernet/mediatek/mtk_wed_mcu.c b/drivers/net/ethernet/mediatek/mtk_wed_mcu.c
+--- a/drivers/net/ethernet/mediatek/mtk_wed_mcu.c
++++ b/drivers/net/ethernet/mediatek/mtk_wed_mcu.c
+@@ -15,6 +15,7 @@
+ #include "mtk_wed_regs.h"
+ #include "mtk_wed_wo.h"
+ #include "mtk_wed.h"
++#include "ppe53_events.h"
+ 
+ static struct mtk_wed_wo_memory_region mem_region[] = {
+ 	[MTK_WED_WO_REGION_EMI] = {
+@@ -234,6 +235,12 @@
+ {
+ 	struct mtk_wed_wo *wo = dev->hw->wed_wo;
+ 
++	/* mt7915 sends disconnect here before the WLAN STA_REC command.
++	 * Revoke on any such record, without parsing private mt76 TLVs.
++	 */
++	if (id == WED_WO_STA_REC)
++		ppe53_invalidate(-ENOLINK);
++
+ 	if (!mtk_wed_get_rx_capa(dev))
+ 		return 0;
+ 
+diff --git a/drivers/net/ethernet/mediatek/ppe53_events.c b/drivers/net/ethernet/mediatek/ppe53_events.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/ppe53_events.c
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* MT7981 paired leases: invalidate the whole pair, never wait on a worker. */
++#include <linux/atomic.h>
++#include <linux/init.h>
++#include <linux/netdevice.h>
++#include <net/fib_notifier.h>
++#include <net/netevent.h>
++#include <net/nexthop.h>
++#include <net/switchdev.h>
++
++#include "ppe53_engine.h"
++#include "ppe53_events.h"
++
++static bool events_registered __ro_after_init;
++static atomic64_t event_seq = ATOMIC64_INIT(0);
++
++bool ppe53_events_ready(void)
++{
++	/* Pairs with registration completion in ppe53_events_init(). */
++	return smp_load_acquire(&events_registered);
++}
++
++u64 ppe53_events_seq(void)
++{
++	return atomic64_read_acquire(&event_seq);
++}
++
++/* May hold RTNL, bridge, neighbour table or WED locks. Never re-enter
++ * networking or the WED flow API here, including from the engine callback.
++ */
++void ppe53_invalidate(int reason)
++{
++	if (!ppe53_events_ready())
++		return;
++
++	/* Fully ordered: invalidate outstanding snapshots before taking ppe_lock. */
++	atomic64_inc_return(&event_seq);
++	ppe53_engine_revoke(NULL, reason);
++}
++
++static int ppe53_netdev(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	switch (event) {
++	case NETDEV_GOING_DOWN:
++	case NETDEV_DOWN:
++		ppe53_invalidate(-ENETDOWN);
++		break;
++	case NETDEV_UNREGISTER:
++		ppe53_invalidate(-ENODEV);
++		break;
++	case NETDEV_CHANGE:
++	case NETDEV_REBOOT:
++	case NETDEV_PRECHANGEMTU:
++	case NETDEV_CHANGEMTU:
++	case NETDEV_PRE_CHANGEADDR:
++	case NETDEV_CHANGEADDR:
++	case NETDEV_CHANGENAME:
++	case NETDEV_PRECHANGEUPPER:
++	case NETDEV_CHANGEUPPER:
++	case NETDEV_CHANGELOWERSTATE:
++	case NETDEV_CHANGEINFODATA:
++	case NETDEV_FEAT_CHANGE:
++		ppe53_invalidate(-ENETRESET);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static int ppe53_netevent(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	switch (event) {
++	case NETEVENT_NEIGH_UPDATE:
++		ppe53_invalidate(-EHOSTUNREACH);
++		break;
++	case NETEVENT_REDIRECT:
++	case NETEVENT_IPV4_MPATH_HASH_UPDATE:
++	case NETEVENT_IPV6_MPATH_HASH_UPDATE:
++	case NETEVENT_IPV4_FWD_UPDATE_PRIORITY_UPDATE:
++		ppe53_invalidate(-ENETUNREACH);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static int ppe53_fdb(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	switch (event) {
++	case SWITCHDEV_FDB_ADD_TO_BRIDGE:
++	case SWITCHDEV_FDB_DEL_TO_BRIDGE:
++	case SWITCHDEV_FDB_FLUSH_TO_BRIDGE:
++	case SWITCHDEV_FDB_ADD_TO_DEVICE:
++	case SWITCHDEV_FDB_DEL_TO_DEVICE:
++		ppe53_invalidate(-ESTALE);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static int ppe53_fib(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	/* Includes policy rules and both unicast address families. */
++	ppe53_invalidate(-ENETUNREACH);
++	return NOTIFY_DONE;
++}
++
++static int ppe53_nh(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	if (event != NEXTHOP_EVENT_HW_STATS_REPORT_DELTA)
++		ppe53_invalidate(-ENETUNREACH);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block dev_nb = { .notifier_call = ppe53_netdev, .priority = INT_MAX };
++static struct notifier_block netevent_nb = { .notifier_call = ppe53_netevent, .priority = INT_MAX };
++static struct notifier_block fdb_nb = { .notifier_call = ppe53_fdb, .priority = INT_MAX };
++static struct notifier_block fib_nb = { .notifier_call = ppe53_fib, .priority = INT_MAX };
++static struct notifier_block nh_nb = { .notifier_call = ppe53_nh, .priority = INT_MAX };
++
++/* Built-in driver, init_net only for L3 control. Registration replays some
++ * state immediately; ignore it until every source is attached. Netevent
++ * and switchdev are global so unrelated events may end the lease too.
++ */
++static int __init ppe53_events_init(void)
++{
++	int err = -EOPNOTSUPP;
++
++	if (!IS_BUILTIN(CONFIG_NET_SWITCHDEV) || !IS_BUILTIN(CONFIG_BRIDGE) ||
++	    !init_net.ipv4.notifier_ops || !init_net.ipv6.notifier_ops)
++		goto fail;
++	err = register_netdevice_notifier_net(&init_net, &dev_nb);
++	if (err)
++		goto fail;
++	err = register_netevent_notifier(&netevent_nb);
++	if (err)
++		goto undo_dev;
++	err = register_switchdev_notifier(&fdb_nb);
++	if (err)
++		goto undo_netevent;
++	err = register_fib_notifier(&init_net, &fib_nb, NULL, NULL);
++	if (err)
++		goto undo_fdb;
++	err = register_nexthop_notifier(&init_net, &nh_nb, NULL);
++	if (err)
++		goto undo_fib;
++
++	/* Publish all subscriptions to ppe53_events_ready() together. */
++	smp_store_release(&events_registered, true);
++	return 0;
++
++undo_fib:
++	unregister_fib_notifier(&init_net, &fib_nb);
++undo_fdb:
++	unregister_switchdev_notifier(&fdb_nb);
++undo_netevent:
++	unregister_netevent_notifier(&netevent_nb);
++undo_dev:
++	unregister_netdevice_notifier_net(&init_net, &dev_nb);
++fail:
++	pr_err("ppe53: lifecycle notifiers unavailable: %d\n", err);
++	return err;
++}
++late_initcall(ppe53_events_init);
+diff --git a/drivers/net/ethernet/mediatek/control.inc b/drivers/net/ethernet/mediatek/control.inc
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/control.inc
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++struct ppe53_control {
++	u64 epoch;
++	bool enabled;
++};
++
++/* Caller serializes transitions. No user-provided evidence or device keys. */
++static int ppe53_request(struct ppe53_control *c, const char *buf, size_t count)
++{
++	int err = 0;
++
++	if (count == 3 && !memcmp(buf, "on\n", 3)) {
++		err = ppe53_prerequisites();
++		if (!err) {
++			if (c->enabled)
++				return 0;
++			if (ppe53_engine_busy())
++				return -EBUSY;
++			c->epoch++;
++			c->enabled = true;
++			return 0;
++		}
++		if (!c->enabled && !ppe53_engine_busy())
++			return err;
++	} else if (count != 4 || memcmp(buf, "off\n", 4)) {
++		return -EINVAL;
++	}
++	c->enabled = false;
++	c->epoch++;
++	ppe53_engine_revoke(NULL, -ECANCELED);
++	return ppe53_engine_busy() ? -EBUSY : err;
++}
+diff --git a/drivers/net/ethernet/mediatek/glue.inc b/drivers/net/ethernet/mediatek/glue.inc
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/glue.inc
+@@ -0,0 +1,165 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#include "ppe53_events.h"
++#include "ppe53_path.h"
++#include "adapter.h"
++
++static DEFINE_MUTEX(ppe53_control_mutex);
++static atomic_t ppe55_last_error = ATOMIC_INIT(0);
++extern int ppe56_lab_armed;
++
++static int ppe53_prerequisites(void)
++{
++	if (!ppe53_events_ready())
++		return -ENODEV;
++	return 0;
++}
++
++#include "control.inc"
++
++static struct ppe53_control ppe53_ctl;
++static atomic64_t ppe53_allowed_epoch = ATOMIC64_INIT(0);
++
++/* ppe_lock may already be held. Do not acquire other locks here. */
++static bool ppe53_live(u64 epoch, u64 seq)
++{
++	return epoch && epoch == atomic64_read(&ppe53_allowed_epoch) &&
++	       ppe53_events_ready() && seq == ppe53_events_seq() &&
++	       !ppe53_engine_interlock();
++}
++
++/* Last completed once; off/on commands must not erase the evidence. */
++static struct ppe57_diag ppe57_last = { .reason = "idle", .detail = "none" };
++static int ppe57_errno;
++static u64 ppe57_serial;
++
++static int ppe53_once(struct mtk_ppe *ppe, u64 epoch, u64 seq, struct ppe57_diag *diag)
++{
++	struct mtk_6rd_probe probe = {};
++	struct ppe53_path_ctx *ctx;
++	int err = -EBUSY;
++
++	if (!ppe53_live(epoch, seq))
++		return -EACCES;
++	if (!device_trylock(ppe->dev))
++		return -EBUSY;
++	if (!device_is_bound(ppe->dev) || ppe != ppe->eth->ppe[0] || !ppe->eth->ppe[1])
++		goto unlock;
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx) {
++		err = -ENOMEM;
++		goto unlock;
++	}
++	ctx->guard.epoch = epoch;
++	ctx->guard.seq = seq;
++	ctx->guard.valid = ppe53_live;
++	spin_lock_init(&probe.lock);
++	init_completion(&probe.seen);
++	err = mtk_6rd_attach(ppe);
++	if (err)
++		goto put;
++	rcu_assign_pointer(ppe->pair_tap->probe, &probe);
++	err = wait_for_completion_interruptible_timeout(&probe.seen, HZ);
++	RCU_INIT_POINTER(ppe->pair_tap->probe, NULL);
++	synchronize_net();
++	if (err < 0)
++		goto put;
++	if (!err || probe.conflict || !probe.ct || !probe.tx || !probe.rx ||
++	    !mtk_6rd_he(&probe.flow) || !ppe53_live(epoch, seq)) {
++		diag->reason = "probe_failed";
++		if (!err)
++			diag->detail = "timeout";
++		else if (probe.conflict)
++			diag->detail = "conflict";
++		else if (!probe.ct || !probe.tx || !probe.rx)
++			diag->detail = "incomplete";
++		else if (!mtk_6rd_he(&probe.flow))
++			diag->detail = "not_he";
++		else
++			diag->detail = "epoch_or_event";
++		err = -ESTALE;
++		goto put;
++	}
++	ctx->probe = &probe;
++	ctx->input.flow = probe.flow;
++	ctx->input.ct = probe.ct;
++	ctx->input.diag = diag;
++	ctx->input.epoch = epoch;
++	ctx->input.event_seq = seq;
++	ctx->input.lan = probe.lan;
++	ctx->input.sit = probe.sit;
++	ctx->input.tx = probe.tx;
++	ctx->input.rx = probe.rx;
++	ctx->input.conflict = probe.conflict;
++	ctx->input.saw_syn = probe.syn_ct && probe.syn_ct == probe.ct;
++	ether_addr_copy(ctx->input.client_mac, probe.client_mac);
++	err = -EBUSY;
++	if (rtnl_trylock()) {
++		err = ppe53_engine_run(ppe->eth, &ctx->input, ppe53_path_resolve);
++		rtnl_unlock();
++		if (!err && !ppe53_live(epoch, seq)) {
++			diag->reason = "lease_invalid";
++			diag->detail = "after_run";
++			err = -ESTALE;
++		}
++	}
++put:
++	if (probe.syn_ct)
++		nf_conntrack_put(&probe.syn_ct->ct_general);
++	if (probe.ct)
++		nf_conntrack_put(&probe.ct->ct_general);
++	kfree(ctx);
++unlock:
++	device_unlock(ppe->dev);
++	return err;
++}
++
++int ppe53_command(struct mtk_ppe *ppe, const char *buf, size_t count)
++{
++	u64 epoch, seq;
++	int ret;
++
++	mutex_lock(&ppe53_control_mutex);
++	if (count == 5 && !memcmp(buf, "once\n", 5)) {
++		struct ppe57_diag diag = {};
++
++		epoch = atomic64_read(&ppe53_allowed_epoch);
++		seq = ppe53_events_seq();
++		mutex_unlock(&ppe53_control_mutex);
++		ret = ppe ? ppe53_once(ppe, epoch, seq, &diag) : -EINVAL;
++		mutex_lock(&ppe53_control_mutex);
++		ppe57_last = diag;
++		ppe57_last.reason = diag.reason ?: (ret ? "admission_failed" : "ok");
++		ppe57_last.detail = diag.detail ?: "none";
++		ppe57_errno = ret;
++		ppe57_serial++;
++		atomic_set(&ppe55_last_error, ret);
++		mutex_unlock(&ppe53_control_mutex);
++		return ret;
++	}
++	if ((count == 4 && !memcmp(buf, "off\n", 4)) || ppe53_prerequisites())
++		atomic64_set(&ppe53_allowed_epoch, 0);
++	ret = ppe53_request(&ppe53_ctl, buf, count);
++	if (!ret && ppe53_ctl.enabled)
++		atomic64_set(&ppe53_allowed_epoch, ppe53_ctl.epoch);
++	ppe56_lab_armed = ppe53_ctl.enabled && atomic64_read(&ppe53_allowed_epoch);
++	atomic_set(&ppe55_last_error, ret);
++	mutex_unlock(&ppe53_control_mutex);
++	return ret;
++}
++
++void ppe53_status(struct seq_file *m)
++{
++	mutex_lock(&ppe53_control_mutex);
++	seq_printf(m, "enabled %u\nready %u\ninterlock %d\nbusy %u\nevents %llu\n",
++		   !!atomic64_read(&ppe53_allowed_epoch), ppe53_events_ready(),
++		   ppe53_engine_interlock(), ppe53_engine_busy(), ppe53_events_seq());
++	seq_printf(m, "once_id %llu\nonce_errno %d\nreason %s\ndetail %s\n",
++		   ppe57_serial, ppe57_errno, ppe57_last.reason, ppe57_last.detail);
++	seq_printf(m, "retired_alias_reads %u\nbucket %s\n", ppe57_last.retired,
++		   ppe57_last.bucket ?: "none");
++	if (ppe57_last.bucket)
++		seq_printf(m, "ppe %u\nslot %05x\nib1 %08x\nstate %u\ntc_owner %u\n",
++			   ppe57_last.engine, ppe57_last.slot, ppe57_last.ib1,
++			   ppe57_last.state, ppe57_last.tc_owner);
++	mutex_unlock(&ppe53_control_mutex);
++}
+\ В конце файла нет новой строки
+diff --git a/drivers/net/ethernet/mediatek/ppe53_engine.inc b/drivers/net/ethernet/mediatek/ppe53_engine.inc
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/ppe53_engine.inc
+@@ -0,0 +1,536 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Private to mtk_ppe.c. No entry point from the Online sampler. */
++enum { PPE53_TX, PPE53_RX, PPE53_COUNT };
++
++struct ppe53_leg {
++	struct mtk_ppe *ppe;
++	struct mtk_foe_entry key, image;
++	struct mtk_6rd_hit hit;
++	u32 sp, alt;
++	int engine;
++};
++
++struct ppe53_lease {
++	struct timer_list timer;
++	struct mtk_eth *eth;
++	const struct ppe53_input *in;
++	struct ppe53_leg leg[PPE53_COUNT];
++	unsigned long deadline;
++	int gen4, gen6, result;
++	unsigned int published;
++};
++
++/* Single reservation, protected by ppe_lock. Never reuse the stack object
++ * until timer_shutdown_sync(); the TC mutex covers the entire unwind.
++ */
++static struct ppe53_lease *ppe53_owner;
++/* A lost image is not evidence that the hardware stopped. Sticky until
++ * both tables have been reinitialized (even an unrelated off command).
++ */
++static unsigned int ppe53_quarantine;
++
++static bool ppe53_strict(const struct ppe53_input *in)
++{
++	const struct flowi6 *f = &in->flow;
++	struct nf_conn *ct = in->ct;
++	struct mtk_6rd_probe fixed = {};
++
++	if (!ct || !in->tx || !in->rx || in->conflict || !in->epoch ||
++	    in->lan <= 0 || in->sit <= 0 || in->lan == in->sit ||
++	    !is_valid_ether_addr(in->client_mac) || f->flowi6_proto != IPPROTO_TCP ||
++	    f->fl6_sport != htons(49061) || f->fl6_dport != htons(443) ||
++	    ipv6_addr_equal(&f->saddr, &f->daddr) || !mtk_6rd_established(ct, f) ||
++	    nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL)->dst.dir != IP_CT_DIR_ORIGINAL ||
++	    nf_ct_tuple(ct, IP_CT_DIR_REPLY)->dst.dir != IP_CT_DIR_REPLY ||
++	    !READ_ONCE(init_net.ct.sysctl_checksum) ||
++	    (READ_ONCE(nf_tcp_pernet(&init_net)->tcp_loose) &&
++	     (!in->saw_syn || !mtk_6rd_he(f))) ||
++	    READ_ONCE(nf_tcp_pernet(&init_net)->tcp_be_liberal) ||
++	    READ_ONCE(nf_tcp_pernet(&init_net)->tcp_ignore_invalid_rst))
++		return false;
++	if (mtk_6rd_he(f))
++		return (ntohl(f->daddr.s6_addr32[0]) >> 29) == 1;
++	mtk_6rd_flow(&fixed);
++	return mtk_6rd_established(ct, &fixed.flow);
++}
++
++/* No ingress hooks, even on a different device. Checking CT status alone
++ * would miss flowtables which have not yet admitted this connection.
++ */
++static bool ppe53_no_ingress(void)
++{
++	struct net_device *dev;
++
++	ASSERT_RTNL();
++	for_each_netdev(&init_net, dev)
++		if (rcu_access_pointer(dev->nf_hooks_ingress))
++			return false;
++	return true;
++}
++
++static bool ppe53_valid(struct ppe53_lease *l)
++{
++	struct mtk_eth *eth = l->eth;
++	int i;
++
++	lockdep_assert_held(&ppe_lock);
++	if (!ppe53_live(l->in->epoch, l->in->event_seq) ||
++	    ppe53_owner != l || ppe53_quarantine ||
++	    eth->soc->version != 2 || eth->soc->offload_version != 2 ||
++	    eth->soc->ppe_num != 2 || eth->soc->hash_offset != 4 ||
++	    eth->soc->foe_entry_size != MTK_FOE_ENTRY_V2_SIZE || eth->ppe[0] == eth->ppe[1] ||
++	    test_bit(MTK_RESETTING, &eth->state) ||
++	    l->gen4 != rt_genid_ipv4(&init_net) || l->gen6 != rt_genid_ipv6(&init_net) ||
++	    !ppe53_strict(l->in))
++		return false;
++	for (i = 0; i < 2; i++) {
++		struct mtk_ppe *ppe = eth->ppe[i];
++
++		if (!ppe || ppe->eth != eth || !ppe->lab_ready || !ppe->accounting ||
++		    !ppe->foe_table || !ppe->foe_flow || atomic_read(&ppe->l2_flows.nelems) ||
++		    ppe->lab_busy != (l->published == PPE53_COUNT) ||
++		    ppe->lab_active != ppe->lab_busy)
++			return false;
++	}
++	return true;
++}
++
++static int ppe53_build(struct ppe53_lease *l, struct ppe53_route *r)
++{
++	struct flowi6 flow = l->in->flow;
++	struct mtk_eth *eth = l->eth;
++	bool wired = r->path == MTK_6RD_WIRED;
++	u8 client[ETH_ALEN];
++	int i;
++
++	if (!r->local || !r->peer || r->local == r->peer || !r->gateway ||
++	    r->wan <= 0 || r->port <= 0 || r->wan == r->port ||
++	    r->wan == l->in->lan || r->wan == l->in->sit ||
++	    r->port == l->in->lan || r->port == l->in->sit ||
++	    !is_valid_ether_addr(r->wan_mac) || !is_valid_ether_addr(r->gateway_mac) ||
++	    !is_valid_ether_addr(r->lan_mac) || r->path > MTK_6RD_WIRED ||
++	    (wired && (r->queue || r->bss || r->wcid)) ||
++	    (!wired && (r->queue > 3 || r->bss > 63 || !r->wcid || r->wcid >= 0x3ff)))
++		return -EINVAL;
++	if (!mtk_6rd_he(&flow) &&
++	    (r->local != htonl(0xc0000201) || r->peer != htonl(0xc6336402)))
++		return -EADDRNOTAVAIL;
++	ether_addr_copy(client, l->in->client_mac);
++	for (i = 0; i < PPE53_COUNT; i++) {
++		struct ppe53_leg *leg = &l->leg[i];
++		struct mtk_foe_entry *img = &leg->image;
++		struct mtk_foe_ipv6_6rd *t = &img->ipv6_6rd;
++		bool rx = i == PPE53_RX;
++		u32 type = rx ? MTK_PPE_PKT_TYPE_IPV6_6RD : MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T;
++		u8 out = rx && !wired ? PSE_WDMA0_PORT + r->path : PSE_GDM1_PORT;
++
++		leg->engine = rx || wired ? 0 : r->path;
++		leg->ppe = eth->ppe[leg->engine];
++		leg->sp = rx || wired ? PSE_GDM1_PORT : PSE_WDMA0_PORT + r->path;
++		if (mtk_foe_entry_prepare(eth, img, MTK_PPE_PKT_TYPE_IPV6_6RD,
++					  IPPROTO_TCP, out, rx ? r->lan_mac : r->wan_mac,
++					  rx ? client : r->gateway_mac) ||
++		    mtk_foe_entry_set_ipv6_tuple(eth, img,
++						 (rx ? &flow.daddr : &flow.saddr)->s6_addr32,
++						 rx ? flow.fl6_dport : flow.fl6_sport,
++						 (rx ? &flow.saddr : &flow.daddr)->s6_addr32,
++						 rx ? flow.fl6_sport : flow.fl6_dport))
++			return -EINVAL;
++		if (rx && !wired) {
++			if (mtk_foe_entry_set_wdma(eth, img, r->path, r->queue, r->bss,
++						   r->wcid, false))
++				return -EINVAL;
++		} else if (mtk_foe_entry_set_dsa(eth, img, rx ? 1 : 0) ||
++			   mtk_foe_entry_set_queue(eth, img, rx ? 4 : 3)) {
++			return -EINVAL;
++		}
++		t->tunnel_src_ip = ntohl(rx ? r->peer : r->local);
++		t->tunnel_dest_ip = ntohl(rx ? r->local : r->peer);
++		if (rx) {
++			img->ib1 |= MTK_FOE_IB1_BIND_TUNNEL_DECAP_V2;
++		} else {
++			u32 sum = 0x4500 + 0x4000 + (64 << 8) + IPPROTO_IPV6;
++
++			t->ttl = 64;
++			t->flag = 2;
++			t->per_flow_6rd_id = 1;
++			sum += (t->tunnel_src_ip >> 16) + (t->tunnel_src_ip & 0xffff);
++			sum += (t->tunnel_dest_ip >> 16) + (t->tunnel_dest_ip & 0xffff);
++			sum = (sum & 0xffff) + (sum >> 16);
++			t->hdr_csum = (sum & 0xffff) + (sum >> 16);
++		}
++		t->ib2 |= MTK_FOE_IB2_MIB_CNT_V2;
++		leg->key = *img;
++		leg->key.ipv6.ports = 0xa5a5a500 | IPPROTO_TCP;
++		leg->alt = mtk_ppe_hash_entry(eth, &leg->key);
++		leg->key.ipv6.ports = img->ipv6.ports;
++		leg->key.ib1 = FIELD_PREP(MTK_FOE_IB1_PACKET_TYPE_V2, type);
++	}
++	return 0;
++}
++
++/* Only the timestamp may change. FIN is a teardown-only exception. */
++static bool ppe53_owned(struct ppe53_leg *leg, bool cleanup)
++{
++	struct mtk_ppe *ppe = leg->ppe;
++	struct mtk_foe_entry *hw = mtk_foe_get_entry(ppe, leg->hit.slot);
++	u32 ib1 = READ_ONCE(hw->ib1), expect = leg->image.ib1;
++	int i;
++
++	if (!hlist_empty(&ppe->foe_flow[leg->hit.slot / 4]))
++		return false;
++	if (cleanup && FIELD_GET(MTK_FOE_IB1_STATE, ib1) == MTK_FOE_STATE_FIN)
++		expect = (expect & ~MTK_FOE_IB1_STATE) |
++			 FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_FIN);
++	if ((expect ^ ib1) & ~MTK_FOE_IB1_BIND_TIMESTAMP_V2)
++		return false;
++	dma_rmb();
++	for (i = 0; i < MTK_FOE_ENTRY_V2_SIZE / sizeof(u32) - 1; i++)
++		if (READ_ONCE(hw->data[i]) != leg->image.data[i])
++			return false;
++	dma_rmb();
++	return !((READ_ONCE(hw->ib1) ^ ib1) & ~MTK_FOE_IB1_BIND_TIMESTAMP_V2);
++}
++
++/* TC insertion is serialized by the existing TC mutex. Only reserve
++ * the two four-way buckets and their 3T aliases while both legs exist.
++ * Do not suppress unrelated learned flows on either engine.
++ */
++static bool ppe54_reserved(struct mtk_ppe *ppe, u16 hash)
++{
++	struct ppe53_lease *l = ppe53_owner;
++	int i;
++
++	lockdep_assert_held(&ppe_lock);
++	if (!ppe->lab_busy)
++		return false;
++	if (!l || l->eth != ppe->eth || l->published != PPE53_COUNT)
++		return true;
++	for (i = 0; i < PPE53_COUNT; i++) {
++		const struct ppe53_leg *leg = &l->leg[i];
++
++		if (hash / 4 == leg->hit.slot / 4 || hash / 4 == leg->alt / 4)
++			return true;
++	}
++	return false;
++}
++
++/* Diagnostic only: a TC conflict identifies a bucket, not a specific slot. */
++static bool ppe58_conflict(struct ppe53_lease *l, int engine, u32 slot, u32 ib1,
++			   bool alt, bool tc)
++{
++	struct ppe57_diag *d = l->in->diag;
++
++	if (d && !d->reason && !d->bucket) {
++		d->bucket = alt ? "alias_3t" : "primary_5t";
++		d->engine = engine;
++		d->slot = slot;
++		d->ib1 = ib1;
++		d->state = FIELD_GET(MTK_FOE_IB1_STATE, ib1);
++		d->tc_owner = tc;
++	}
++	return false;
++}
++
++/* Exclude siblings and alternate 3T buckets on both engines. */
++static bool ppe53_exclusive(struct ppe53_lease *l)
++{
++	int i, j, k;
++
++	for (i = 0; i < PPE53_COUNT; i++) {
++		struct ppe53_leg *leg = &l->leg[i];
++		u32 base = leg->hit.slot & ~3U;
++
++		for (j = 0; j < 2; j++) {
++			struct mtk_ppe *ppe = l->eth->ppe[j];
++
++			if (!hlist_empty(&ppe->foe_flow[base / 4]))
++				return ppe58_conflict(l, j, base, 0, false, true);
++			if (!hlist_empty(&ppe->foe_flow[leg->alt / 4]))
++				return ppe58_conflict(l, j, leg->alt, 0, true, true);
++			for (k = 0; k < 8; k++) {
++				u32 slot = (k < 4 ? base : leg->alt) + (k & 3);
++				struct mtk_foe_entry *hw = mtk_foe_get_entry(ppe, slot);
++				u32 ib1;
++
++				if (j == leg->engine && slot == leg->hit.slot)
++					continue;
++				ib1 = READ_ONCE(hw->ib1);
++				if (!ib1)
++					continue;
++				/* Clear preserves non-state bits. Never use an alias
++				 * as a target or touch its payload. Keep primary
++				 * siblings, static slots and changing words excluded.
++				 */
++				if (k >= 4 && !(ib1 & (MTK_FOE_IB1_STATE | MTK_FOE_IB1_STATIC))) {
++					dma_rmb();
++					if (READ_ONCE(hw->ib1) == ib1) {
++						if (l->in->diag)
++							l->in->diag->retired++;
++						continue;
++					}
++				}
++				return ppe58_conflict(l, j, slot, ib1, k >= 4, false);
++			}
++		}
++	}
++	return true;
++}
++
++/* Record the first failure under ppe_lock, including timer teardown. */
++static bool ppe57_fail(struct ppe53_lease *l, const char *reason, const char *detail)
++{
++	struct ppe57_diag *diag = l->in->diag;
++
++	lockdep_assert_held(&ppe_lock);
++	if (diag && !diag->reason) {
++		diag->reason = reason;
++		diag->detail = detail;
++	}
++	return false;
++}
++
++static bool ppe53_check(struct ppe53_lease *l, bool first)
++{
++	int i;
++
++	if (!ppe53_valid(l))
++		return ppe57_fail(l, "lease_invalid", "before_check");
++	for (i = 0; i < PPE53_COUNT; i++) {
++		struct ppe53_leg *leg = &l->leg[i];
++		struct mtk_6rd_hit hit;
++
++		if (i < l->published) {
++			if (!ppe53_owned(leg, false))
++				return ppe57_fail(l, "ownership_lost", i ? "rx" : "tx");
++			continue;
++		}
++		if (!mtk_6rd_lookup(l->eth, &leg->key, leg->engine, leg->sp, &hit)) {
++			const char *why = i ? "lookup_rx_failed" : "lookup_tx_failed";
++
++			if (hit.conflict)
++				why = "bucket_conflict";
++			else if (hit.changed)
++				why = "entry_changed";
++			return ppe57_fail(l, why, hit.failure);
++		}
++		if (first)
++			leg->hit = hit;
++		else if (((hit.ib1 ^ leg->hit.ib1) &
++			  ~mtk_get_ib1_ts_mask(l->eth)) ||
++			 hit.slot != leg->hit.slot)
++			return ppe57_fail(l, "entry_changed", i ? "rx" : "tx");
++	}
++	if (!ppe53_exclusive(l))
++		return ppe57_fail(l, "bucket_conflict", "alias_or_sibling");
++	return ppe53_valid(l) || ppe57_fail(l, "lease_invalid", "after_check");
++}
++
++static void ppe53_cancel_locked(struct mtk_eth *eth, int reason)
++{
++	struct ppe53_lease *l = ppe53_owner;
++	bool dirty = false;
++	int i;
++
++	lockdep_assert_held(&ppe_lock);
++	if (!l || (eth && l->eth != eth))
++		return;
++	/* Withdraw inbound first. Never restore an old UNB or erase a new owner. */
++	while (l->published) {
++		struct ppe53_leg *leg = &l->leg[--l->published];
++		struct mtk_flow_entry entry = {
++			.type = MTK_FLOW_TYPE_L4,
++			.hash = leg->hit.slot,
++		};
++		struct mtk_foe_entry *hw = mtk_foe_get_entry(leg->ppe, entry.hash);
++
++		if (!ppe53_owned(leg, true)) {
++			ppe57_fail(l, "ownership_lost", "withdraw");
++			dirty = true;
++			continue;
++		}
++		__mtk_foe_entry_clear(leg->ppe, &entry, true);
++		dma_rmb();
++		if (READ_ONCE(hw->ib1) & MTK_FOE_IB1_STATE)
++			dirty = true;
++	}
++	for (i = 0; i < 2; i++) {
++		struct mtk_ppe *ppe = l->eth->ppe[i];
++
++		ppe->lab_busy = false;
++		ppe->lab_active = false;
++		if (dirty)
++			ppe->lab_ready = false;
++	}
++	if (dirty)
++		ppe53_quarantine = BIT(0) | BIT(1);
++	if (dirty)
++		ppe57_fail(l, "withdraw_failed", "quarantine");
++	else if (reason)
++		ppe57_fail(l, "revoked", "cancel");
++	l->result = dirty ? -EUCLEAN : reason;
++	ppe53_owner = NULL;
++}
++
++void ppe53_engine_revoke(struct mtk_eth *eth, int reason)
++{
++	spin_lock_bh(&ppe_lock);
++	ppe53_cancel_locked(eth, reason < 0 ? reason : -ECANCELED);
++	spin_unlock_bh(&ppe_lock);
++}
++
++bool ppe53_engine_busy(void)
++{
++	bool busy;
++
++	spin_lock_bh(&ppe_lock);
++	busy = ppe53_owner || ppe53_quarantine;
++	spin_unlock_bh(&ppe_lock);
++	return busy;
++}
++
++static void ppe53_timeout(struct timer_list *timer)
++{
++	struct ppe53_lease *l = from_timer(l, timer, timer);
++
++	spin_lock_bh(&ppe_lock);
++	if (ppe53_owner == l)
++		ppe53_cancel_locked(l->eth, ppe53_check(l, false) ? 0 : -ESTALE);
++	spin_unlock_bh(&ppe_lock);
++}
++
++static int ppe53_publish(struct ppe53_lease *l)
++{
++	int i;
++
++	lockdep_assert_held(&ppe_lock);
++	if (!ppe53_check(l, false))
++		return -ESTALE;
++	l->deadline = jiffies + msecs_to_jiffies(100);
++	mod_timer(&l->timer, l->deadline);
++	for (i = 0; i < PPE53_COUNT; i++) {
++		struct ppe53_leg *leg = &l->leg[i];
++
++		if (!ppe53_check(l, false) || time_after_eq(jiffies, l->deadline))
++			return -ESTALE;
++		if (signal_pending(current))
++			return -EINTR;
++		leg->image.ib1 |= leg->hit.ib1 & MTK_6RD_SP_V2;
++		__mtk_foe_entry_commit(leg->ppe, &leg->image, leg->hit.slot, true);
++		l->published++;
++		if (!ppe53_owned(leg, false)) {
++			ppe57_fail(l, "publish_failed", i ? "rx" : "tx");
++			return -ESTALE;
++		}
++	}
++	for (i = 0; i < 2; i++) {
++		l->eth->ppe[i]->lab_busy = true;
++		l->eth->ppe[i]->lab_active = true;
++	}
++	return ppe53_check(l, false) && !time_after_eq(jiffies, l->deadline) ? 0 : -ESTALE;
++}
++
++static int ppe53_revalidate(struct ppe53_lease *l, const struct ppe53_route *route,
++			    ppe53_resolve_fn resolve)
++{
++	struct ppe53_route check = {};
++	int err;
++
++	if (!ppe53_no_ingress())
++		return -EBUSY;
++	err = resolve(l->eth, l->in, &check);
++	if (err)
++		return err < 0 ? err : -EINVAL;
++	return memcmp(route, &check, sizeof(check)) ? -ESTALE : 0;
++}
++
++int ppe53_engine_run(struct mtk_eth *eth, const struct ppe53_input *in,
++		     ppe53_resolve_fn resolve)
++{
++	struct ppe53_lease l = { .eth = eth, .in = in };
++	struct ppe53_route route = {};
++	bool wed = false;
++	int err = -EBUSY;
++
++	ASSERT_RTNL();
++	if (!eth || !in || !resolve || !eth->ppe[0] || !eth->ppe[1] ||
++	    !device_is_bound(eth->dev) || !ppe53_strict(in))
++		return -EINVAL;
++	if (!ppe53_tc_trylock())
++		return -EBUSY;
++	timer_setup_on_stack(&l.timer, ppe53_timeout, 0);
++	spin_lock_bh(&ppe_lock);
++	if (ppe53_owner)
++		goto unlock;
++	l.gen4 = rt_genid_ipv4(&init_net);
++	l.gen6 = rt_genid_ipv6(&init_net);
++	ppe53_owner = &l;
++	if (!ppe53_valid(&l)) {
++		ppe53_owner = NULL;
++		goto unlock;
++	}
++	spin_unlock_bh(&ppe_lock);
++	err = ppe53_no_ingress() ? resolve(eth, in, &route) : -EBUSY;
++	if (err > 0)
++		err = -EINVAL;
++	if (!err)
++		err = ppe53_build(&l, &route);
++	spin_lock_bh(&ppe_lock);
++	if (err)
++		ppe57_fail(&l, "path_failed", "resolve_or_build");
++	if (!err && !ppe53_check(&l, true))
++		err = -ESTALE;
++	if (!err && !ppe53_check(&l, false))
++		err = -ESTALE;
++	if (!err)
++		err = ppe53_engine_interlock();
++	if (err)
++		goto cancel;
++	spin_unlock_bh(&ppe_lock);
++	if (route.path != MTK_6RD_WIRED) {
++		err = ppe53_wed_get(eth, route.path);
++		wed = !err;
++	}
++	if (!err)
++		err = ppe53_revalidate(&l, &route, resolve);
++	spin_lock_bh(&ppe_lock);
++	if (err)
++		ppe57_fail(&l, err == -ESTALE ? "route_changed" : "path_failed", "pre_publish");
++	if (!err) {
++		err = ppe53_publish(&l);
++		if (err)
++			ppe57_fail(&l, "publish_failed", "deadline_or_signal");
++	}
++	while (!err && ppe53_owner == &l) {
++		spin_unlock_bh(&ppe_lock);
++		schedule_timeout_interruptible(1);
++		spin_lock_bh(&ppe_lock);
++		if (ppe53_owner != &l)
++			break;
++		spin_unlock_bh(&ppe_lock);
++		err = signal_pending(current) ? -EINTR : ppe53_revalidate(&l, &route, resolve);
++		spin_lock_bh(&ppe_lock);
++		if (ppe53_owner != &l)
++			break;
++		if (err == -ESTALE)
++			ppe57_fail(&l, "route_changed", "lease");
++		if (err || !ppe53_check(&l, false)) {
++			err = err ?: -ESTALE;
++			break;
++		}
++		if (time_after_eq(jiffies, l.deadline))
++			break;
++	}
++cancel:
++	if (ppe53_owner == &l)
++		ppe53_cancel_locked(eth, err);
++	err = l.result;
++unlock:
++	spin_unlock_bh(&ppe_lock);
++	timer_shutdown_sync(&l.timer);
++	destroy_timer_on_stack(&l.timer);
++	if (wed)
++		ppe53_wed_put(eth, route.path);
++	ppe53_tc_unlock();
++	return err;
++}
+\ В конце файла нет новой строки
+diff --git a/drivers/net/ethernet/mediatek/ppe55_sysfs.inc b/drivers/net/ethernet/mediatek/ppe55_sysfs.inc
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/ppe55_sysfs.inc
+@@ -0,0 +1,159 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Built-in MT7981, one controller. Never infer hardware hits from CPU packets. */
++#include <linux/nsproxy.h>
++#include <linux/sysfs.h>
++
++static bool ppe55_permitted(void)
++{
++	return capable(CAP_NET_ADMIN) && current->nsproxy &&
++	       current->nsproxy->net_ns == &init_net;
++}
++
++static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	int ret;
++
++	if (!ppe55_permitted())
++		return -EPERM;
++	if ((count != 1 && count != 2) || (count == 2 && buf[1] != '\n') ||
++	    (buf[0] != '0' && buf[0] != '1')) {
++		atomic_set(&ppe55_last_error, -EINVAL);
++		return -EINVAL;
++	}
++	/* Only the controller, never the debugfs single-flow request. */
++	if (buf[0] == '0')
++		ret = ppe53_command(NULL, "off\n", 4);
++	else
++		ret = ppe53_command(NULL, "on\n", 3);
++	if (ret)
++		return ret;
++	return count;
++}
++
++static ssize_t enable_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	if (!ppe55_permitted())
++		return -EPERM;
++	return sysfs_emit(buf, "%u\n", !!atomic64_read(&ppe53_allowed_epoch));
++}
++
++static ssize_t active_flows_show(struct device *dev, struct device_attribute *attr,
++				 char *buf)
++{
++	int active;
++
++	if (!ppe55_permitted())
++		return -EPERM;
++	spin_lock_bh(&ppe_lock);
++	active = ppe53_owner && ppe53_owner->published == PPE53_COUNT &&
++		 !ppe53_quarantine;
++	spin_unlock_bh(&ppe_lock);
++	return sysfs_emit(buf, "%d\n", active);
++}
++
++static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	const char *state;
++
++	if (!ppe55_permitted())
++		return -EPERM;
++	mutex_lock(&ppe53_control_mutex);
++	spin_lock_bh(&ppe_lock);
++	if (ppe53_quarantine)
++		state = "quarantine";
++	else if (ppe53_owner)
++		state = ppe53_owner->published == PPE53_COUNT ? "active" : "preparing";
++	else if (!ppe53_events_ready())
++		state = "unavailable";
++	else if (ppe53_engine_interlock())
++		state = "blocked";
++	else
++		state = ppe53_ctl.enabled ? "armed" : "off";
++	spin_unlock_bh(&ppe_lock);
++	mutex_unlock(&ppe53_control_mutex);
++	return sysfs_emit(buf, "%s\n", state);
++}
++
++static ssize_t last_error_show(struct device *dev, struct device_attribute *attr,
++			       char *buf)
++{
++	if (!ppe55_permitted())
++		return -EPERM;
++	return sysfs_emit(buf, "%d\n", atomic_read(&ppe55_last_error));
++}
++
++/* MIB is serial, shared and not generation tagged. In particular a zero
++ * delta after another reader is not a measured zero for this session.
++ */
++static ssize_t ppe55_packets_show(struct device *dev, struct device_attribute *attr,
++				  char *buf)
++{
++	if (!ppe55_permitted())
++		return -EPERM;
++	return sysfs_emit(buf, "unavailable\n");
++}
++
++static ssize_t last_probe_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	ssize_t n;
++
++	if (!ppe55_permitted())
++		return -EPERM;
++	mutex_lock(&ppe53_control_mutex);
++	n = sysfs_emit(buf, "id=%llu errno=%d reason=%s detail=%s\n",
++		       ppe57_serial, ppe57_errno, ppe57_last.reason, ppe57_last.detail);
++	mutex_unlock(&ppe53_control_mutex);
++	return n;
++}
++
++static DEVICE_ATTR_ADMIN_RO(last_probe);
++static DEVICE_ATTR_ADMIN_RW(enable);
++static DEVICE_ATTR_ADMIN_RO(status);
++static DEVICE_ATTR_ADMIN_RO(last_error);
++static DEVICE_ATTR_ADMIN_RO(active_flows);
++static DEVICE_ATTR(tx_packets, 0400, ppe55_packets_show, NULL);
++static DEVICE_ATTR(rx_packets, 0400, ppe55_packets_show, NULL);
++
++static struct attribute *ppe55_attrs[] = {
++	&dev_attr_enable.attr,
++	&dev_attr_last_probe.attr,
++	&dev_attr_status.attr,
++	&dev_attr_last_error.attr,
++	&dev_attr_active_flows.attr,
++	&dev_attr_tx_packets.attr,
++	&dev_attr_rx_packets.attr,
++	NULL,
++};
++
++static const struct attribute_group ppe55_group = {
++	.name = "ppe6rd",
++	.attrs = ppe55_attrs,
++};
++
++static void ppe55_disarm(void *data)
++{
++	ppe53_command(NULL, "off\n", 4);
++}
++
++static int ppe55_register(struct device *dev)
++{
++	int err;
++
++	err = devm_add_action_or_reset(dev, ppe55_disarm, NULL);
++	if (err)
++		return err;
++	return devm_device_add_group(dev, &ppe55_group);
++}
++
++void ppe55_sysfs_init(struct mtk_eth *eth)
++{
++	if (!of_machine_is_compatible("xiaomi,mi-router-ax3000t-ubootmod") ||
++	    !of_device_is_compatible(eth->dev->of_node, "mediatek,mt7981-eth") ||
++	    eth->soc->version != 2 || eth->soc->ppe_num != 2 ||
++	    eth->soc->foe_entry_size != MTK_FOE_ENTRY_V2_SIZE ||
++	    !eth->ppe[0] || !eth->ppe[1])
++		return;
++	if (ppe55_register(eth->dev))
++		dev_warn(eth->dev, "PPE6RD sysfs registration failed\n");
++}
+\ В конце файла нет новой строки
+diff --git a/drivers/net/ethernet/mediatek/Makefile b/drivers/net/ethernet/mediatek/Makefile
+--- a/drivers/net/ethernet/mediatek/Makefile
++++ b/drivers/net/ethernet/mediatek/Makefile
+@@ -9,5 +9,6 @@
+ ifdef CONFIG_DEBUG_FS
+ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed_debugfs.o
+ endif
++mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += ppe53_events.o
+ obj-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed_ops.o
+ obj-$(CONFIG_NET_MEDIATEK_STAR_EMAC) += mtk_star_emac.o
