@@ -1,4 +1,9 @@
-# PPE5.8: paired SIT leases (AX3000T, MT7981, lab only)
+# AX3000T paired SIT experiments (MT7981, lab only)
+
+[PPE5.15 TC shadow](ppe515/README.md) is an optional incremental patch on
+PPE5.8. Run the tests below **before** applying the second patch.
+
+## PPE5.8: paired SIT leases
 
 **Not for production WAN.** This optional source snapshot is outside the
 OpenWrt patch queue. It contains a real hardware writer. Use isolated hardware;
