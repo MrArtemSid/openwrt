@@ -1,0 +1,18 @@
+config ppe6rd 'main'
+	# Default-disabled. Fill source_ipv6 and dest_ipv6 (and optionally
+	# client_mac) before setting enabled to '1'.
+	option enabled '0'
+	option lan_iface 'br-lan'
+	option sit_iface '6in4-henet'
+	option source_ipv6 ''
+	option dest_ipv6 ''
+	option client_mac ''
+	# The ppe53 strict matcher is compiled for 49061 -> 443; changing
+	# these values is a configuration error, not a way to select a flow.
+	option source_port '49061'
+	option dest_port '443'
+	# Kernel hold lease is hard-coded to 60s; the controller releases
+	# and refreshes at lease_seconds (5..60).
+	option lease_seconds '60'
+	option poll_interval '1'
+	option retry_interval '2'

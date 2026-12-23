@@ -1,0 +1,1228 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Managed hardware 6in4 controller for AX3000T MT7981 (one owner, one flow).
+# Fail-closed defaults: config enabled=0, gate closed, no nft rules unless the
+# service is enabled, preflight passes and a lease is armed.
+set -u
+umask 077
+export LC_ALL=C
+PATH=${PPE6RD_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+
+TAG=ppe6rd
+TABLE=ppe6rd
+CT_MARK=0x36524436
+META_MARK=0x10000
+CT_MARK_DEC=$((0x36524436))
+FIXED_SPORT=49061
+FIXED_DPORT=443
+
+RUN_DIR=${PPE6RD_RUN_DIR:-/var/run/ppe6rd}
+LOCK_DIR=${PPE6RD_LOCK_DIR:-/var/lock}
+SYSFS_DIR=${PPE6RD_SYSFS_DIR:-/sys/devices/platform/soc/15100000.ethernet/ppe6rd}
+DEBUGFS_NODE=${PPE6RD_DEBUGFS_NODE:-/sys/kernel/debug/ppe0/ppe53}
+CONNTRACK=${PPE6RD_CONNTRACK:-/proc/net/nf_conntrack}
+CONFIG_FILE=${PPE6RD_CONFIG:-/etc/config/ppe6rd}
+LIB_DIR=${PPE6RD_LIB_DIR:-/usr/lib/ppe6rd}
+HOLDER=${PPE6RD_HOLDER:-$LIB_DIR/lease-holder}
+FW4_LOCK=${PPE6RD_FW4_LOCK:-/var/run/fw4.lock}
+FW4_STATE=${PPE6RD_FW4_STATE:-/var/run/fw4.state}
+SYS_MODULE_DIR=${PPE6RD_SYS_MODULE_DIR:-/sys/module}
+KALLSYMS=${PPE6RD_KALLSYMS:-/proc/kallsyms}
+MODULE_FILE=${PPE6RD_MODULE_FILE:-/lib/modules/$(uname -r 2>/dev/null)/nft_flow_offload.ko}
+SYSCTL_DIR=${PPE6RD_SYSCTL_DIR:-/proc/sys/net/netfilter}
+SYS_CLASS_NET=${PPE6RD_SYS_CLASS_NET:-/sys/class/net}
+
+PID_FILE=$RUN_DIR/daemon.pid
+STATE_FILE=$RUN_DIR/status
+HOLD_RC=$RUN_DIR/hold.rc
+HOLD_PIDS=$RUN_DIR/holder.pids
+LEASE_PID_FILE=$RUN_DIR/lease.pid
+
+cfg_enabled=0
+cfg_lan_iface=br-lan
+cfg_sit_iface=6in4-henet
+cfg_source_ipv6=
+cfg_dest_ipv6=
+cfg_client_mac=
+cfg_source_port=49061
+cfg_dest_port=443
+cfg_lease_seconds=60
+cfg_poll_interval=1
+cfg_retry_interval=2
+
+LOAD_ERR=
+FAIL_REASON=
+INSTALL_ERR=
+LEASE_REASON=
+STOP=0
+RELOAD=0
+RULES_ACTIVE=0
+RULES_SIG=
+LEASE_ACTIVE=0
+HOLDER_PID=
+HOLD_START=0
+CTL_LOCKED=0
+FW4_LOCKED=0
+DAEMON_PID=
+STATE_CUR=init
+STATE_ERR=
+STATE_PROBE=
+STATE_LEASE=0
+STATE_RULES=0
+STATE_SIG=
+LAST_LOG_KEY=
+STOP_REQUESTED=0
+
+log() {
+	level=$1
+	shift
+	[ "$#" -gt 0 ] || return 0
+	logger -t ppe6rd -p "daemon.$level" "$*" >/dev/null 2>&1 || :
+}
+
+read_val() {
+	if [ -r "$1" ]; then
+		tr -d '\r\n' < "$1" 2>/dev/null
+	fi
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+validate_uint() { # value min max
+	is_uint "$1" || return 1
+	[ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+is_ifname() {
+	case "$1" in
+		''|*[!A-Za-z0-9_.-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 15 ] && [ "$1" != "." ] && [ "$1" != ".." ]
+}
+
+is_mac() {
+	printf '%s\n' "$1" | grep -Eq '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$' || return 1
+	first=${1%%:*}
+	case "$first" in
+		*[13579bdfBDF]) return 1 ;;
+	esac
+	case "$1" in
+		ff:ff:ff:ff:ff:ff|00:00:00:00:00:00|FF:FF:FF:FF:FF:FF) return 1 ;;
+	esac
+	return 0
+}
+
+is_ipv6() {
+	printf '%s\n' "$1" | awk '
+		function group_ok(g,   i, c) {
+			if (length(g) < 1 || length(g) > 4) return 0
+			for (i = 1; i <= length(g); i++) {
+				c = substr(g, i, 1)
+				if (c !~ /^[0-9A-Fa-f]$/) return 0
+			}
+			return 1
+		}
+		{
+			s = $0
+			if (s == "" || s !~ /^[0-9A-Fa-f:]+$/) exit 1
+			if (s ~ /:::/) exit 1
+			dbl = index(s, "::")
+			if (dbl) {
+				pre = substr(s, 1, dbl - 1)
+				post = substr(s, dbl + 2)
+				if (index(post, "::")) exit 1
+				np = (pre == "") ? 0 : split(pre, a, ":")
+				nq = (post == "") ? 0 : split(post, b, ":")
+				if (np + nq > 7) exit 1
+				for (i = 1; i <= np; i++) if (!group_ok(a[i])) exit 1
+				for (i = 1; i <= nq; i++) if (!group_ok(b[i])) exit 1
+				exit 0
+			}
+			n = split(s, a, ":")
+			if (n != 8) exit 1
+			for (i = 1; i <= n; i++) if (!group_ok(a[i])) exit 1
+			exit 0
+		}'
+}
+
+is_he_prefix() {
+	low=$(printf '%s' "$1" | tr 'A-F' 'a-f')
+	case "$low" in
+		2001:470:*|2001:0470:*) return 0 ;;
+	esac
+	return 1
+}
+
+is_global_unicast() {
+	low=$(printf '%s' "$1" | tr 'A-F' 'a-f')
+	first=${low%%:*}
+	case "$first" in
+		[23][0-9a-f][0-9a-f][0-9a-f]) return 0 ;;
+	esac
+	return 1
+}
+
+validate_config() {
+	LOAD_ERR=""
+	case "$cfg_enabled" in
+		0|1) ;;
+		*) LOAD_ERR=bad_enabled; return 1 ;;
+	esac
+	is_ifname "$cfg_lan_iface" || { LOAD_ERR=bad_lan_iface; return 1; }
+	is_ifname "$cfg_sit_iface" || { LOAD_ERR=bad_sit_iface; return 1; }
+	[ "$cfg_lan_iface" != "$cfg_sit_iface" ] || { LOAD_ERR=iface_collision; return 1; }
+	validate_uint "$cfg_source_port" 1 65535 || { LOAD_ERR=bad_source_port; return 1; }
+	validate_uint "$cfg_dest_port" 1 65535 || { LOAD_ERR=bad_dest_port; return 1; }
+	[ "$cfg_source_port" = "$FIXED_SPORT" ] || { LOAD_ERR=source_port_fixed; return 1; }
+	[ "$cfg_dest_port" = "$FIXED_DPORT" ] || { LOAD_ERR=dest_port_fixed; return 1; }
+	validate_uint "$cfg_lease_seconds" 5 60 || { LOAD_ERR=bad_lease_seconds; return 1; }
+	validate_uint "$cfg_poll_interval" 1 10 || { LOAD_ERR=bad_poll_interval; return 1; }
+	validate_uint "$cfg_retry_interval" 1 60 || { LOAD_ERR=bad_retry_interval; return 1; }
+	if [ -n "$cfg_client_mac" ]; then
+		is_mac "$cfg_client_mac" || { LOAD_ERR=bad_client_mac; return 1; }
+	fi
+	if [ -n "$cfg_source_ipv6" ]; then
+		is_ipv6 "$cfg_source_ipv6" || { LOAD_ERR=bad_source_ipv6; return 1; }
+		is_he_prefix "$cfg_source_ipv6" || { LOAD_ERR=source_not_he_prefix; return 1; }
+	fi
+	if [ -n "$cfg_dest_ipv6" ]; then
+		is_ipv6 "$cfg_dest_ipv6" || { LOAD_ERR=bad_dest_ipv6; return 1; }
+		is_global_unicast "$cfg_dest_ipv6" || { LOAD_ERR=dest_not_global; return 1; }
+	fi
+	if [ "$cfg_enabled" = 1 ]; then
+		[ -n "$cfg_source_ipv6" ] || { LOAD_ERR=source_ipv6_required; return 1; }
+		[ -n "$cfg_dest_ipv6" ] || { LOAD_ERR=dest_ipv6_required; return 1; }
+		[ "$cfg_source_ipv6" != "$cfg_dest_ipv6" ] || { LOAD_ERR=addresses_equal; return 1; }
+	fi
+	return 0
+}
+
+load_config() {
+	cfg_enabled=0
+	cfg_lan_iface=br-lan
+	cfg_sit_iface=6in4-henet
+	cfg_source_ipv6=
+	cfg_dest_ipv6=
+	cfg_client_mac=
+	cfg_source_port=49061
+	cfg_dest_port=443
+	cfg_lease_seconds=60
+	cfg_poll_interval=1
+	cfg_retry_interval=2
+	LOAD_ERR=""
+	if [ ! -r "$CONFIG_FILE" ]; then
+		LOAD_ERR=config_missing
+		return 1
+	fi
+	parsed=$(awk -f "$LIB_DIR/parse-config.awk" "$CONFIG_FILE" 2>/dev/null) || {
+		LOAD_ERR=config_syntax
+		return 1
+	}
+	# Values are whitelisted by parse-config.awk: no quotes, $, or spaces.
+	eval "$parsed"
+	validate_config
+}
+
+cfg_sig() {
+	if [ -r "$CONFIG_FILE" ]; then
+		sha256sum "$CONFIG_FILE" 2>/dev/null | cut -d' ' -f1
+	else
+		printf '%s\n' none
+	fi
+}
+
+render_ruleset() {
+	tpl=$LIB_DIR/nft.ruleset.template
+	if [ ! -r "$tpl" ]; then
+		FAIL_REASON=template_missing
+		return 1
+	fi
+	if [ -n "$cfg_client_mac" ]; then
+		mac_match="ether saddr $cfg_client_mac "
+	else
+		mac_match=
+	fi
+	awk -v tag="$TAG" -v lan="$cfg_lan_iface" -v sit="$cfg_sit_iface" \
+	    -v src="$cfg_source_ipv6" -v dst="$cfg_dest_ipv6" \
+	    -v mac="$mac_match" -v sport="$cfg_source_port" -v dport="$cfg_dest_port" \
+	    -v ctmark="$CT_MARK" -v metamark="$META_MARK" '
+		{
+			gsub(/@TAG@/, tag)
+			gsub(/@LAN_IFACE@/, lan)
+			gsub(/@SIT_IFACE@/, sit)
+			gsub(/@SRC@/, src)
+			gsub(/@DST@/, dst)
+			gsub(/@MAC_MATCH@/, mac)
+			gsub(/@SPORT@/, sport)
+			gsub(/@DPORT@/, dport)
+			gsub(/@CT_MARK@/, ctmark)
+			gsub(/@META_MARK@/, metamark)
+			print
+		}' "$tpl"
+}
+
+ctl_lock() {
+	if [ "$CTL_LOCKED" = 1 ]; then
+		return 0
+	fi
+	exec 8>"$LOCK_DIR/ppe6rd-ctl.lock" 2>/dev/null || return 1
+	if ! flock -x -w 5 8 2>/dev/null; then
+		return 1
+	fi
+	CTL_LOCKED=1
+	return 0
+}
+
+ctl_unlock() {
+	if [ "$CTL_LOCKED" = 1 ]; then
+		flock -u 8 2>/dev/null || :
+		CTL_LOCKED=0
+	fi
+}
+
+firewall_lock() {
+	if [ "$FW4_LOCKED" = 1 ]; then
+		return 0
+	fi
+	exec 7>"$FW4_LOCK" 2>/dev/null || return 1
+	if ! flock -x -w 5 7 2>/dev/null; then
+		return 1
+	fi
+	FW4_LOCKED=1
+	return 0
+}
+
+firewall_unlock() {
+	if [ "$FW4_LOCKED" = 1 ]; then
+		flock -u 7 2>/dev/null || :
+		FW4_LOCKED=0
+	fi
+}
+
+pid_alive() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	kill -0 "$1" 2>/dev/null
+}
+
+pid_cmd_has() {
+	[ -r "/proc/$1/cmdline" ] || return 1
+	tr '\000' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -Fq "$2"
+}
+
+nap() { # seconds; wakes early on STOP/RELOAD
+	n=${1:-1}
+	while [ "$n" -gt 0 ] && [ "$STOP" = 0 ] && [ "$RELOAD" = 0 ]; do
+		sleep 1
+		n=$((n - 1))
+	done
+}
+
+stop_holder() {
+	holder=${HOLDER_PID:-}
+	if [ -z "$holder" ] && [ -r "$LEASE_PID_FILE" ]; then
+		holder=$(read_val "$LEASE_PID_FILE")
+	fi
+	if pid_alive "$holder" && pid_cmd_has "$holder" 'lease-holder'; then
+		kill -TERM "$holder" 2>/dev/null || :
+		i=0
+		while pid_alive "$holder" && [ "$i" -lt 15 ]; do
+			sleep 0.2
+			i=$((i + 1))
+		done
+		if pid_alive "$holder"; then
+			kill -KILL "$holder" 2>/dev/null || :
+		fi
+	fi
+	if [ -r "$HOLD_PIDS" ]; then
+		while read -r p1 p2; do
+			for p in $p1 $p2; do
+				if pid_alive "$p" && pid_cmd_has "$p" "$DEBUGFS_NODE"; then
+					kill -KILL "$p" 2>/dev/null || :
+				fi
+			done
+		done < "$HOLD_PIDS"
+	fi
+	if pid_alive "$holder"; then
+		wait "$holder" 2>/dev/null || :
+	fi
+	rm -f "$HOLD_RC" "$HOLD_PIDS" "$LEASE_PID_FILE"
+	HOLDER_PID=
+	LEASE_ACTIVE=0
+}
+
+write_gate() {
+	if [ -w "$SYSFS_DIR/enable" ]; then
+		printf '%s\n' "$1" > "$SYSFS_DIR/enable" 2>/dev/null
+	else
+		return 1
+	fi
+}
+
+cleanup_nft_locked() {
+	if nft list table inet fw4 >/dev/null 2>&1; then
+		chain=$(nft -a list chain inet fw4 forward 2>/dev/null || :)
+		handles=$(printf '%s\n' "$chain" | awk -v tag="$TAG" \
+			'index($0, "comment \"" tag "\" # handle ") > 0 { print $NF }')
+		for h in $handles; do
+			case "$h" in
+				''|*[!0-9]*) continue ;;
+			esac
+			nft delete rule inet fw4 forward handle "$h" >/dev/null 2>&1 || :
+		done
+	fi
+	if nft list table inet "$TABLE" >/dev/null 2>&1; then
+		nft delete table inet "$TABLE" >/dev/null 2>&1 || :
+	fi
+}
+
+cleanup_all() {
+	# Close the gate first: this also revokes a live kernel owner.
+	if [ -e "$SYSFS_DIR/enable" ]; then
+		write_gate 0 2>/dev/null || log err 'gate_close_failed'
+	fi
+	stop_holder
+	ctl_owned=0
+	if [ "$CTL_LOCKED" = 0 ]; then
+		if ctl_lock; then
+			ctl_owned=1
+		else
+			log err 'ctl_lock_failed_cleanup'
+		fi
+	fi
+	fw4_owned=0
+	if firewall_lock; then
+		fw4_owned=1
+		cleanup_nft_locked
+	else
+		log err 'fw4_lock_failed_cleanup'
+		nft delete table inet "$TABLE" >/dev/null 2>&1 || :
+	fi
+	if [ "$fw4_owned" = 1 ]; then
+		firewall_unlock
+	fi
+	if [ "$ctl_owned" = 1 ]; then
+		ctl_unlock
+	fi
+	RULES_ACTIVE=0
+	RULES_SIG=
+	LEASE_ACTIVE=0
+	rm -f "$HOLD_RC" "$HOLD_PIDS" "$LEASE_PID_FILE"
+}
+
+check_sysctl_file() { # name expected
+	if [ ! -r "$SYSCTL_DIR/$1" ]; then
+		FAIL_REASON="sysctl_missing_$1"
+		return 1
+	fi
+	v=$(read_val "$SYSCTL_DIR/$1")
+	if [ "$v" != "$2" ]; then
+		FAIL_REASON="sysctl_bad_$1"
+		return 1
+	fi
+	return 0
+}
+
+check_sysctls() {
+	check_sysctl_file nf_conntrack_checksum 1 || return 1
+	check_sysctl_file nf_conntrack_tcp_loose 0 || return 1
+	check_sysctl_file nf_conntrack_tcp_be_liberal 0 || return 1
+	check_sysctl_file nf_conntrack_tcp_ignore_invalid_rst 0 || return 1
+	return 0
+}
+
+check_interfaces_route() {
+	ip link show dev "$cfg_lan_iface" >/dev/null 2>&1 || {
+		FAIL_REASON=lan_iface_missing
+		return 1
+	}
+	ip link show dev "$cfg_sit_iface" >/dev/null 2>&1 || {
+		FAIL_REASON=sit_iface_missing
+		return 1
+	}
+	sit_type=$(read_val "$SYS_CLASS_NET/$cfg_sit_iface/type")
+	if [ "$sit_type" != 776 ]; then
+		FAIL_REASON=sit_iface_not_sit
+		return 1
+	fi
+	route=$(ip -6 route get "$cfg_dest_ipv6" from "$cfg_source_ipv6" \
+		iif "$cfg_lan_iface" mark 0x10000 2>/dev/null) || {
+		FAIL_REASON=route_missing
+		return 1
+	}
+	printf '%s\n' "$route" | awk -v dev="$cfg_sit_iface" '
+		{
+			for (i = 1; i < NF; i++)
+				if ($i == "dev" && $(i + 1) == dev)
+					found = 1
+		}
+		END { exit found ? 0 : 1 }' || {
+		FAIL_REASON=route_not_sit
+		return 1
+	}
+	return 0
+}
+
+flowtable_ok_locked() {
+	[ -f "$FW4_STATE" ] || { FAIL_REASON=fw4_not_loaded; return 1; }
+	[ -d "$SYS_MODULE_DIR/nft_flow_offload" ] || { FAIL_REASON=module_not_loaded; return 1; }
+	nft list table inet fw4 >/dev/null 2>&1 || { FAIL_REASON=fw4_table_missing; return 1; }
+	flow=$(nft list flowtable inet fw4 ft 2>/dev/null) || {
+		FAIL_REASON=flowtable_missing
+		return 1
+	}
+	case "$flow" in
+		*'flags offload'*) ;;
+		*) FAIL_REASON=flowtable_no_offload; return 1 ;;
+	esac
+	if printf '%s\n' "$flow" | grep -Fq "\"$cfg_sit_iface\""; then
+		:
+	elif printf '%s\n' "$flow" | grep -Eq "devices.*[^A-Za-z0-9_.-]$cfg_sit_iface([^A-Za-z0-9_.-]|$)"; then
+		:
+	else
+		FAIL_REASON=flowtable_no_sit
+		return 1
+	fi
+	ing=$(read_val "$SYSFS_DIR/ingress")
+	case "$ing" in
+		blocked=1*) ;;
+		*) FAIL_REASON=ingress_missing; return 1 ;;
+	esac
+	return 0
+}
+
+check_protection_locked() {
+	flowtable_ok_locked || return 1
+	if [ ! -r "$MODULE_FILE" ] || ! grep -aq 'protected_mark' "$MODULE_FILE"; then
+		FAIL_REASON=module_unpatched
+		return 1
+	fi
+	if [ ! -r "$KALLSYMS" ] || ! grep -qw 'nf_flowtable_protected_active' "$KALLSYMS"; then
+		FAIL_REASON=kernel_symbol_missing
+		return 1
+	fi
+	return 0
+}
+
+check_table_locked() {
+	tbl=$(nft -a list table inet "$TABLE" 2>/dev/null) || {
+		FAIL_REASON=table_missing
+		return 1
+	}
+	cnt=$(printf '%s\n' "$tbl" | awk -v pat="comment \"$TAG:" 'index($0, pat) > 0 { n++ } END { print n + 0 }')
+	case "$cnt" in
+		4) ;;
+		*) FAIL_REASON=table_rules_wrong; return 1 ;;
+	esac
+	return 0
+}
+
+check_our_rules_locked() {
+	chain=$(nft -a list chain inet fw4 forward 2>/dev/null) || {
+		FAIL_REASON=fw4_forward_missing
+		return 1
+	}
+	printf '%s\n' "$chain" | awk -v tag="$TAG" '
+		BEGIN { n = 0; bad = 0; idx = 0; flow = 0; est = 0; max_tag = 0 }
+		{
+			idx++
+			if (index($0, "comment \"" tag "\" # handle ") > 0) {
+				n++
+				max_tag = idx
+				if (index($0, "ct mark 0x36524436") == 0) bad = 1
+				if (index($0, "accept") == 0) bad = 1
+			}
+			if (index($0, "flow add @ft") > 0 && !flow) flow = idx
+			if (index($0, "Handle forwarded flows") > 0 && !est) est = idx
+		}
+		END {
+			if (n != 3 || bad) exit 1
+			if (flow && max_tag > flow) exit 1
+			if (est && max_tag > est) exit 1
+			exit 0
+		}' || {
+		FAIL_REASON=fw4_rules_wrong
+		return 1
+	}
+	return 0
+}
+
+check_no_stale_locked() {
+	if nft list table inet "$TABLE" >/dev/null 2>&1; then
+		FAIL_REASON=stale_table
+		return 1
+	fi
+	chain=$(nft -a list chain inet fw4 forward 2>/dev/null || :)
+	if printf '%s\n' "$chain" | grep -Fq "comment \"$TAG\" # handle "; then
+		FAIL_REASON=stale_rules
+		return 1
+	fi
+	return 0
+}
+
+gate_closed_state() {
+	en=$(read_val "$SYSFS_DIR/enable")
+	st=$(read_val "$SYSFS_DIR/status")
+	if [ "$en" != 0 ]; then
+		FAIL_REASON=gate_not_closed
+		return 1
+	fi
+	case "$st" in
+		blocked|off) return 0 ;;
+		*) FAIL_REASON="sysfs_status_${st:-unknown}"; return 1 ;;
+	esac
+}
+
+preflight() {
+	FAIL_REASON=""
+	for f in status enable active_flows last_error last_probe ingress; do
+		if [ ! -e "$SYSFS_DIR/$f" ]; then
+			FAIL_REASON="sysfs_${f}_missing"
+			return 1
+		fi
+	done
+	if [ ! -w "$SYSFS_DIR/enable" ]; then
+		FAIL_REASON=sysfs_enable_not_writable
+		return 1
+	fi
+	if [ ! -e "$DEBUGFS_NODE" ]; then
+		FAIL_REASON=debugfs_missing
+		return 1
+	fi
+	if [ ! -r "$CONNTRACK" ]; then
+		FAIL_REASON=conntrack_unreadable
+		return 1
+	fi
+	check_sysctls || return 1
+	check_interfaces_route || return 1
+	if ! firewall_lock; then
+		FAIL_REASON=fw4_lock_failed
+		return 1
+	fi
+	if ! check_protection_locked; then
+		firewall_unlock
+		return 1
+	fi
+	if ! check_no_stale_locked; then
+		firewall_unlock
+		return 1
+	fi
+	firewall_unlock
+	gate_closed_state || return 1
+	return 0
+}
+
+firewall_healthy() {
+	FAIL_REASON=""
+	if ! firewall_lock; then
+		FAIL_REASON=fw4_lock_failed
+		return 1
+	fi
+	ok=0
+	if flowtable_ok_locked && check_our_rules_locked && check_table_locked; then
+		ok=1
+	fi
+	firewall_unlock
+	[ "$ok" = 1 ]
+}
+
+install_rules() {
+	FAIL_REASON=""
+	INSTALL_ERR=""
+	ctl_owned=0
+	if [ "$CTL_LOCKED" = 0 ]; then
+		if ! ctl_lock; then
+			INSTALL_ERR=ctl_lock
+			return 1
+		fi
+		ctl_owned=1
+	fi
+	if ! firewall_lock; then
+		INSTALL_ERR=fw4_lock
+		[ "$ctl_owned" = 1 ] && ctl_unlock
+		return 1
+	fi
+	if ! check_protection_locked; then
+		INSTALL_ERR=$FAIL_REASON
+		firewall_unlock
+		[ "$ctl_owned" = 1 ] && ctl_unlock
+		return 1
+	fi
+	tmp="$RUN_DIR/.rules.$$"
+	if ! render_ruleset > "$tmp" || grep -q '@[A-Z_][A-Z_]*@' "$tmp"; then
+		INSTALL_ERR=${FAIL_REASON:-template_unresolved}
+		rm -f "$tmp"
+		firewall_unlock
+		[ "$ctl_owned" = 1 ] && ctl_unlock
+		return 1
+	fi
+	if ! nft -c -f "$tmp" >/dev/null 2>&1; then
+		INSTALL_ERR=nft_check_failed
+		rm -f "$tmp"
+		firewall_unlock
+		[ "$ctl_owned" = 1 ] && ctl_unlock
+		return 1
+	fi
+	if ! nft -f "$tmp" >/dev/null 2>&1; then
+		INSTALL_ERR=nft_apply_failed
+		rm -f "$tmp"
+		firewall_unlock
+		[ "$ctl_owned" = 1 ] && ctl_unlock
+		return 1
+	fi
+	rm -f "$tmp"
+	if ! check_our_rules_locked || ! check_table_locked; then
+		INSTALL_ERR="verify_$FAIL_REASON"
+		cleanup_nft_locked
+		firewall_unlock
+		[ "$ctl_owned" = 1 ] && ctl_unlock
+		return 1
+	fi
+	firewall_unlock
+	[ "$ctl_owned" = 1 ] && ctl_unlock
+	return 0
+}
+
+ct_strict_exists() {
+	[ -r "$CONNTRACK" ] || return 1
+	grep -q "sport=$cfg_source_port " "$CONNTRACK" 2>/dev/null || return 1
+	awk -f "$LIB_DIR/ct-strict.awk" \
+		-v want_src="$cfg_source_ipv6" -v want_dst="$cfg_dest_ipv6" \
+		-v want_sport="$cfg_source_port" -v want_dport="$cfg_dest_port" \
+		-v want_mark="$CT_MARK_DEC" "$CONNTRACK" >/dev/null 2>&1
+}
+
+read_probe() {
+	read_val "$SYSFS_DIR/last_probe"
+}
+
+close_gate() {
+	write_gate 0 2>/dev/null || log err 'gate_close_failed'
+}
+
+wait_holder_reap() {
+	if [ -n "${HOLDER_PID:-}" ]; then
+		wait "$HOLDER_PID" 2>/dev/null || :
+	fi
+	HOLDER_PID=
+	LEASE_ACTIVE=0
+	rm -f "$HOLD_RC" "$HOLD_PIDS" "$LEASE_PID_FILE"
+}
+
+start_lease() {
+	LEASE_REASON=""
+	if ! ctl_lock; then
+		LEASE_REASON=ctl_lock
+		return 1
+	fi
+	en=$(read_val "$SYSFS_DIR/enable")
+	st=$(read_val "$SYSFS_DIR/status")
+	if [ "$en" != 0 ] || { [ "$st" != blocked ] && [ "$st" != off ]; }; then
+		write_gate 0 2>/dev/null || :
+		en=$(read_val "$SYSFS_DIR/enable")
+		st=$(read_val "$SYSFS_DIR/status")
+		if [ "$en" != 0 ]; then
+			LEASE_REASON=gate_busy
+			ctl_unlock
+			return 1
+		fi
+	fi
+	rm -f "$HOLD_RC" "$HOLD_PIDS"
+	if ! write_gate 1; then
+		LEASE_REASON=gate_enable_failed
+		ctl_unlock
+		return 1
+	fi
+	st=
+	i=0
+	while [ "$i" -lt 10 ]; do
+		if [ "$STOP" = 1 ] || [ "$RELOAD" = 1 ]; then
+			break
+		fi
+		en=$(read_val "$SYSFS_DIR/enable")
+		st=$(read_val "$SYSFS_DIR/status")
+		[ "$en" = 1 ] && [ "$st" = armed ] && break
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if [ "$STOP" = 1 ] || [ "$RELOAD" = 1 ]; then
+		write_gate 0 2>/dev/null || :
+		LEASE_REASON=stop
+		ctl_unlock
+		return 1
+	fi
+	if [ "$en" != 1 ] || [ "$st" != armed ]; then
+		write_gate 0 2>/dev/null || :
+		LEASE_REASON="not_armed_${st:-unknown}"
+		ctl_unlock
+		return 1
+	fi
+	HOLD_START=$(date +%s 2>/dev/null || printf '0\n')
+	"$HOLDER" "$DEBUGFS_NODE" "$HOLD_RC" "$$" "$HOLD_PIDS" "$0" \
+		</dev/null >/dev/null 2>&1 8>&- 7>&- &
+	HOLDER_PID=$!
+	printf '%s\n' "$HOLDER_PID" > "$LEASE_PID_FILE" 2>/dev/null || :
+	LEASE_ACTIVE=1
+	ctl_unlock
+
+	i=0
+	while [ "$i" -lt 25 ]; do
+		if [ "$STOP" = 1 ]; then
+			LEASE_REASON=stop
+			break
+		fi
+		if [ "$RELOAD" = 1 ]; then
+			LEASE_REASON=reload
+			break
+		fi
+		sleep 0.2
+		i=$((i + 1))
+		st=$(read_val "$SYSFS_DIR/status")
+		af=$(read_val "$SYSFS_DIR/active_flows")
+		if [ "$st" = active ] && [ "$af" = 1 ]; then
+			return 0
+		fi
+		if [ -e "$HOLD_RC" ] || ! kill -0 "$HOLDER_PID" 2>/dev/null; then
+			LEASE_REASON="hold_exit_${st:-unknown}"
+			break
+		fi
+	done
+	if [ -z "$LEASE_REASON" ]; then
+		LEASE_REASON=activate_timeout
+	fi
+	close_gate
+	stop_holder
+	return 1
+}
+
+monitor_lease() {
+	LEASE_REASON=""
+	while [ "$STOP" = 0 ]; do
+		if [ "$RELOAD" = 1 ]; then
+			LEASE_REASON=reload
+			return 1
+		fi
+		if ! load_config; then
+			LEASE_REASON="config_${LOAD_ERR:-invalid}"
+			return 1
+		fi
+		if [ "$cfg_enabled" != 1 ]; then
+			LEASE_REASON=disabled
+			return 1
+		fi
+		sig=$(cfg_sig)
+		if [ "$sig" != "$RULES_SIG" ]; then
+			LEASE_REASON=config_changed
+			return 1
+		fi
+		now=$(date +%s 2>/dev/null || printf '0\n')
+		elapsed=$((now - HOLD_START))
+		if [ -e "$HOLD_RC" ] || ! kill -0 "$HOLDER_PID" 2>/dev/null; then
+			rc=$(read_val "$HOLD_RC")
+			st=$(read_val "$SYSFS_DIR/status")
+			af=$(read_val "$SYSFS_DIR/active_flows")
+			close_gate
+			wait_holder_reap
+			if [ "$elapsed" -ge "$cfg_lease_seconds" ]; then
+				if ct_strict_exists && firewall_healthy; then
+					LEASE_REASON=""
+					return 2
+				fi
+				LEASE_REASON=flow_lost
+				return 1
+			fi
+			LEASE_REASON="lease_revoked_${st:-unknown}_${af:-unknown}_rc${rc:-na}"
+			return 1
+		fi
+		if [ "$elapsed" -ge "$cfg_lease_seconds" ]; then
+			close_gate
+			stop_holder
+			if ct_strict_exists && firewall_healthy; then
+				LEASE_REASON=""
+				return 2
+			fi
+			LEASE_REASON=flow_lost
+			return 1
+		fi
+		if ! firewall_healthy; then
+			LEASE_REASON="firewall_${FAIL_REASON:-changed}"
+			return 1
+		fi
+		st=$(read_val "$SYSFS_DIR/status")
+		af=$(read_val "$SYSFS_DIR/active_flows")
+		if [ "$st" != active ] || [ "$af" != 1 ]; then
+			LEASE_REASON="engine_lost_${st:-unknown}_${af:-unknown}"
+			return 1
+		fi
+		if ! ct_strict_exists; then
+			LEASE_REASON=flow_lost
+			return 1
+		fi
+		nap "$cfg_poll_interval"
+	done
+	LEASE_REASON=stop
+	return 1
+}
+
+log_transition() {
+	key="$STATE_CUR|$STATE_ERR|$STATE_LEASE"
+	if [ "$key" = "$LAST_LOG_KEY" ]; then
+		return 0
+	fi
+	LAST_LOG_KEY=$key
+	case "$STATE_CUR" in
+		active)
+			log notice 'state=active lease=1 gate=enabled'
+			;;
+		waiting)
+			log notice 'state=waiting gate=closed rules=installed'
+			;;
+		disabled)
+			log notice 'state=disabled gate=closed rules=removed'
+			;;
+		failed)
+			log warning "state=failed reason=$STATE_ERR probe=$STATE_PROBE"
+			;;
+		config_error)
+			log err "state=config_error reason=$STATE_ERR"
+			;;
+		stopped)
+			log notice 'state=stopped gate=closed rules=removed'
+			;;
+		*)
+			log info "state=$STATE_CUR"
+			;;
+	esac
+}
+
+set_state() { # state error probe lease rules
+	STATE_CUR=$1
+	STATE_ERR=${2:-}
+	STATE_PROBE=${3:-}
+	STATE_LEASE=${4:-0}
+	STATE_RULES=${5:-$RULES_ACTIVE}
+	sig="$STATE_CUR|$STATE_ERR|$STATE_PROBE|$STATE_LEASE|$STATE_RULES|${DAEMON_PID:-}"
+	if [ "$sig" = "$STATE_SIG" ]; then
+		log_transition
+		return 0
+	fi
+	STATE_SIG=$sig
+	tmp="$RUN_DIR/.status.$$"
+	{
+		printf 'state=%s\n' "$STATE_CUR"
+		printf 'error=%s\n' "$STATE_ERR"
+		printf 'last_probe=%s\n' "$STATE_PROBE"
+		printf 'lease=%s\n' "$STATE_LEASE"
+		printf 'rules=%s\n' "$STATE_RULES"
+		printf 'pid=%s\n' "${DAEMON_PID:-}"
+		printf 'updated=%s\n' "$(date +%s 2>/dev/null || printf '0')"
+	} > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATE_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+	log_transition
+}
+
+fail_closed() { # reason
+	reason=$1
+	cleanup_all
+	probe=$(read_probe)
+	set_state failed "$reason" "$probe" 0 0
+}
+
+finish_daemon() {
+	STOP_REQUESTED=1
+	cleanup_all
+	if [ -n "${DAEMON_PID:-}" ] && [ -r "$PID_FILE" ]; then
+		cur=$(read_val "$PID_FILE")
+		if [ "$cur" = "$DAEMON_PID" ]; then
+			rm -f "$PID_FILE"
+		fi
+	fi
+	set_state stopped "" "" 0 0
+	ctl_unlock
+	firewall_unlock
+}
+
+run_daemon() {
+	mkdir -p "$RUN_DIR" "$LOCK_DIR" 2>/dev/null || {
+		log err 'runtime_dir_failed'
+		return 1
+	}
+	exec 9>"$LOCK_DIR/ppe6rd-run.lock" 2>/dev/null || {
+		log err 'run_lock_open_failed'
+		return 1
+	}
+	if ! flock -n 9 2>/dev/null; then
+		log warn 'already_running'
+		return 1
+	fi
+	DAEMON_PID=$$
+	tmp="$PID_FILE.tmp"
+	printf '%s\n' "$DAEMON_PID" > "$tmp" 2>/dev/null && mv -f "$tmp" "$PID_FILE" 2>/dev/null || {
+		log err 'pid_file_failed'
+		return 1
+	}
+	trap 'STOP=1' TERM INT QUIT
+	trap 'RELOAD=1' HUP
+	trap 'finish_daemon' EXIT
+
+	cleanup_all
+	rm -f "$PID_FILE.stale" "$STATE_FILE"
+	STATE_SIG=
+	set_state init "" "" 0 0
+
+	while [ "$STOP" = 0 ]; do
+		if [ "$RELOAD" = 1 ]; then
+			RELOAD=0
+			fail_closed 'reload'
+			nap "${cfg_retry_interval:-2}"
+			continue
+		fi
+		if ! load_config; then
+			fail_closed "config_${LOAD_ERR:-invalid}"
+			set_state config_error "$LOAD_ERR" "" 0 0
+			nap 2
+			continue
+		fi
+		sig=$(cfg_sig)
+		if [ "$RULES_ACTIVE" = 1 ] && [ "$sig" != "$RULES_SIG" ]; then
+			fail_closed 'config_changed'
+			nap "$cfg_retry_interval"
+			continue
+		fi
+		if [ "$cfg_enabled" != 1 ]; then
+			if [ "$RULES_ACTIVE" = 1 ] || [ "$STATE_CUR" != disabled ]; then
+				cleanup_all
+				set_state disabled "" "" 0 0
+			fi
+			nap "$cfg_poll_interval"
+			continue
+		fi
+		if ! preflight; then
+			fail_closed "preflight_${FAIL_REASON:-failed}"
+			nap "$cfg_retry_interval"
+			continue
+		fi
+		if [ "$RULES_ACTIVE" != 1 ]; then
+			if ! install_rules; then
+				fail_closed "install_${INSTALL_ERR:-$FAIL_REASON}"
+				nap "$cfg_retry_interval"
+				continue
+			fi
+			RULES_ACTIVE=1
+			RULES_SIG=$sig
+			set_state waiting "" "" 0 1
+		fi
+		if ! firewall_healthy; then
+			fail_closed "firewall_${FAIL_REASON:-changed}"
+			nap "$cfg_retry_interval"
+			continue
+		fi
+		if ! gate_closed_state; then
+			fail_closed "gate_${FAIL_REASON:-state}"
+			nap "$cfg_retry_interval"
+			continue
+		fi
+		if ! ct_strict_exists; then
+			set_state waiting "" "" 0 1
+			nap "$cfg_poll_interval"
+			continue
+		fi
+		if start_lease; then
+			set_state active "" "" 1 1
+			monitor_lease
+			rc=$?
+			if [ "$rc" = 2 ]; then
+				set_state waiting "" "" 0 1
+				sleep 0.2
+				continue
+			fi
+			[ -n "$LEASE_REASON" ] || LEASE_REASON=lease_lost
+			fail_closed "$LEASE_REASON"
+			nap "$cfg_retry_interval"
+			continue
+		else
+			fail_closed "arm_${LEASE_REASON}"
+			nap "$cfg_retry_interval"
+			continue
+		fi
+	done
+	return 0
+}
+
+state_field() {
+	[ -r "$STATE_FILE" ] || return 0
+	awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$STATE_FILE"
+}
+
+cmd_status() {
+	state=$(state_field state)
+	err=$(state_field error)
+	probe=$(state_field last_probe)
+	lease=$(state_field lease)
+	rules=$(state_field rules)
+	pid=$(read_val "$PID_FILE")
+	if [ -z "$pid" ]; then
+		pid=$(state_field pid)
+	fi
+	if pid_alive "$pid" && pid_cmd_has "$pid" 'ppe6rd-controller'; then
+		svc=running
+	else
+		svc=stopped
+		pid=
+	fi
+	en=$(read_val "$SYSFS_DIR/enable")
+	st=$(read_val "$SYSFS_DIR/status")
+	af=$(read_val "$SYSFS_DIR/active_flows")
+	le=$(read_val "$SYSFS_DIR/last_error")
+	lp=$(read_val "$SYSFS_DIR/last_probe")
+	[ -n "$st" ] || st=unavailable
+	[ -n "$en" ] || en=unavailable
+	[ -n "$af" ] || af=unavailable
+	[ -n "$le" ] || le=unavailable
+	[ -n "$lp" ] || lp=unavailable
+	tbl=absent
+	nft list table inet "$TABLE" >/dev/null 2>&1 && tbl=present
+	tagged=0
+	if nft list table inet fw4 >/dev/null 2>&1; then
+		chain=$(nft -a list chain inet fw4 forward 2>/dev/null || :)
+		tagged=$(printf '%s\n' "$chain" | awk -v pat="comment \"$TAG\" # handle " 'index($0, pat) > 0 { n++ } END { print n + 0 }')
+	fi
+	cfg_en=unknown
+	if load_config >/dev/null 2>&1; then
+		cfg_en=$cfg_enabled
+	else
+		cfg_en="invalid:$LOAD_ERR"
+	fi
+	printf 'service=%s\n' "$svc"
+	printf 'pid=%s\n' "$pid"
+	printf 'state=%s\n' "${state:-unknown}"
+	printf 'error=%s\n' "$err"
+	printf 'config_enabled=%s\n' "$cfg_en"
+	printf 'gate_enable=%s\n' "$en"
+	printf 'engine_status=%s\n' "$st"
+	printf 'active_flows=%s\n' "$af"
+	printf 'sysfs_last_error=%s\n' "$le"
+	printf 'sysfs_last_probe=%s\n' "$lp"
+	printf 'state_last_probe=%s\n' "$probe"
+	printf 'lease=%s\n' "${lease:-0}"
+	printf 'rules_state=%s\n' "${rules:-0}"
+	printf 'nft_table=%s\n' "$tbl"
+	printf 'fw4_tagged_rules=%s\n' "$tagged"
+	return 0
+}
+
+cmd_check_config() {
+	if ! load_config; then
+		printf 'ppe6rd: config error: %s\n' "${LOAD_ERR:-invalid}" >&2
+		return 1
+	fi
+	return 0
+}
+
+cmd_render() {
+	if ! load_config; then
+		printf 'ppe6rd: config error: %s\n' "${LOAD_ERR:-invalid}" >&2
+		return 1
+	fi
+	if [ -z "$cfg_source_ipv6" ] || [ -z "$cfg_dest_ipv6" ]; then
+		printf 'ppe6rd: source_ipv6 and dest_ipv6 are required for render\n' >&2
+		return 1
+	fi
+	out=$(render_ruleset) || return 1
+	if printf '%s\n' "$out" | grep -q '@[A-Z_][A-Z_]*@'; then
+		printf 'ppe6rd: template error: unresolved placeholder\n' >&2
+		return 1
+	fi
+	printf '%s\n' "$out"
+}
+
+cmd_cleanup() {
+	cleanup_all
+	rm -f "$PID_FILE"
+	STATE_SIG=
+	STATE_CUR=stopped
+	DAEMON_PID=
+	tmp="$RUN_DIR/.status.$$"
+	mkdir -p "$RUN_DIR" 2>/dev/null || :
+	{
+		printf 'state=stopped\n'
+		printf 'error=\n'
+		printf 'last_probe=\n'
+		printf 'lease=0\n'
+		printf 'rules=0\n'
+		printf 'pid=\n'
+		printf 'updated=%s\n' "$(date +%s 2>/dev/null || printf '0')"
+	} > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATE_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+	return 0
+}
+
+cmd_cleanup_if_dead() { # old daemon pid
+	oldpid=${1:-}
+	case "$oldpid" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	mkdir -p "$RUN_DIR" "$LOCK_DIR" 2>/dev/null || return 1
+	ctl_owned=0
+	if [ "$CTL_LOCKED" = 0 ]; then
+		if ctl_lock; then
+			ctl_owned=1
+		else
+			return 1
+		fi
+	fi
+	cur=""
+	[ -r "$PID_FILE" ] && cur=$(read_val "$PID_FILE")
+	if [ -n "$cur" ] && [ "$cur" != "$oldpid" ]; then
+		[ "$ctl_owned" = 1 ] && ctl_unlock
+		return 0
+	fi
+	cleanup_all
+	rm -f "$PID_FILE"
+	if [ "$ctl_owned" = 1 ]; then
+		ctl_unlock
+	fi
+	return 0
+}
+
+usage() {
+	cat >&2 <<'EOF'
+usage: ppe6rd-controller {run|check-config|render|status|cleanup|cleanup-if-dead PID}
+EOF
+}
+
+case "${1:-}" in
+	run)
+		run_daemon
+		exit $?
+		;;
+	check-config)
+		cmd_check_config
+		exit $?
+		;;
+	render)
+		cmd_render
+		exit $?
+		;;
+	status)
+		cmd_status
+		exit $?
+		;;
+	cleanup)
+		cmd_cleanup
+		exit $?
+		;;
+	cleanup-if-dead)
+		shift
+		cmd_cleanup_if_dead "${1:-}"
+		exit $?
+		;;
+	*)
+		usage
+		exit 2
+		;;
+esac

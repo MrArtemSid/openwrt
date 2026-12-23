@@ -1,0 +1,62 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Bounded hold-lease helper for /sys/kernel/debug/ppe0/ppe53.
+# The kernel write blocks for the lease lifetime. A watchdog terminates the
+# blocked writer and asks the controller to fail closed if the daemon dies.
+set -u
+umask 077
+export LC_ALL=C
+
+if [ "$#" -lt 4 ]; then
+	echo "usage: lease-holder DEBUGFS_NODE RC_FILE PARENT_PID PIDS_FILE [CONTROLLER]" >&2
+	exit 2
+fi
+node=$1
+rcfile=$2
+ppid=$3
+pidsfile=$4
+ctl=${5:-/usr/sbin/ppe6rd-controller}
+
+parent_alive() {
+	kill -0 "$ppid" 2>/dev/null || return 1
+	if [ -r "/proc/$ppid/cmdline" ]; then
+		tr '\000' ' ' < "/proc/$ppid/cmdline" 2>/dev/null | grep -Fq 'ppe6rd-controller' || return 1
+	fi
+	return 0
+}
+
+printf 'hold\n' | dd of="$node" 2>/dev/null &
+writer=$!
+
+(
+	i=0
+	while [ "$i" -lt 70 ]; do
+		parent_alive || break
+		i=$((i + 1))
+		sleep 1
+	done
+	if ! parent_alive; then
+		kill -TERM "$writer" 2>/dev/null || :
+		sleep 1
+		kill -KILL "$writer" 2>/dev/null || :
+		"$ctl" cleanup-if-dead "$ppid" >/dev/null 2>&1 || :
+	fi
+) &
+watchdog=$!
+
+printf '%s %s\n' "$writer" "$watchdog" > "$pidsfile" 2>/dev/null || :
+
+stop_children() {
+	kill -TERM "$watchdog" 2>/dev/null || :
+	kill -TERM "$writer" 2>/dev/null || :
+}
+trap 'stop_children; wait "$writer" 2>/dev/null; exit 0' TERM INT HUP
+
+wait "$writer"
+rc=$?
+if parent_alive; then
+	kill -TERM "$watchdog" 2>/dev/null || :
+	wait "$watchdog" 2>/dev/null || :
+fi
+printf '%s\n' "$rc" > "$rcfile" 2>/dev/null || :
+exit 0

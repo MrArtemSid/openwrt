@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# Test-only dd mock standing in for the blocking debugfs hold write.
+import os, sys, time, signal
+from pathlib import Path
+
+def read(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+def write(path, val):
+    try:
+        Path(path).write_text(str(val) + "\n")
+    except OSError:
+        pass
+
+state = Path(os.environ["MOCK_STATE"])
+sysfs = Path(os.environ["MOCK_SYSFS"])
+status = sysfs / "status"
+enable = sysfs / "enable"
+active = sysfs / "active_flows"
+
+# dd reads stdin (the "hold\n" command) before writing.
+try:
+    sys.stdin.read()
+except Exception:
+    pass
+
+of = None
+for a in sys.argv[1:]:
+    if a.startswith("of="):
+        of = a[3:]
+if not of:
+    sys.exit(1)
+if not Path(of).exists():
+    sys.stderr.write("dd: no such file\n")
+    sys.exit(1)
+
+stopped = False
+
+def cleanup(code):
+    global stopped
+    if not stopped:
+        stopped = True
+        write(status, "blocked")
+        write(active, "0")
+    sys.exit(code)
+
+def on_signal(signum, frame):
+    cleanup(1)
+
+signal.signal(signal.SIGTERM, on_signal)
+signal.signal(signal.SIGINT, on_signal)
+
+if (state / "hold_fail").exists():
+    time.sleep(0.05)
+    sys.exit(1)
+if read(enable, "0") != "1":
+    cleanup(1)
+
+write(status, "active")
+write(active, "1")
+end = time.time() + 60
+while time.time() < end:
+    if (state / "engine_drop").exists():
+        cleanup(1)
+    if read(enable, "0") != "1":
+        cleanup(1)
+    time.sleep(0.05)
+cleanup(1)

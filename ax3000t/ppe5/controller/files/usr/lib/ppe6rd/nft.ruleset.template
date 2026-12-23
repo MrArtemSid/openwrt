@@ -1,0 +1,17 @@
+# Rendered by ppe6rd-controller. Only one configured HE TCP flow is marked.
+destroy table inet @TAG@
+table inet @TAG@ {
+	chain prerouting {
+		type filter hook prerouting priority -153; policy accept;
+		iifname "@LAN_IFACE@" @MAC_MATCH@ip6 saddr @SRC@ ip6 daddr @DST@ ip6 nexthdr tcp tcp sport @SPORT@ tcp dport @DPORT@ ct direction original ct state new ct status != confirmed ct mark 0 meta mark 0 tcp flags & (syn | ack | rst | fin) == syn counter ct mark set @CT_MARK@ comment "@TAG@:mark-syn"
+		iifname "@LAN_IFACE@" @MAC_MATCH@ip6 saddr @SRC@ ip6 daddr @DST@ ip6 nexthdr tcp tcp sport @SPORT@ tcp dport @DPORT@ ct direction original ct state { new, established } ct mark @CT_MARK@ meta mark 0 counter meta mark set @META_MARK@ comment "@TAG@:mark-meta"
+	}
+	chain observe {
+		type filter hook forward priority -10; policy accept;
+		iifname "@LAN_IFACE@" oifname "@SIT_IFACE@" ip6 saddr @SRC@ ip6 daddr @DST@ tcp sport @SPORT@ tcp dport @DPORT@ counter comment "@TAG@:tx"
+		iifname "@SIT_IFACE@" oifname "@LAN_IFACE@" ip6 saddr @DST@ ip6 daddr @SRC@ tcp sport @DPORT@ tcp dport @SPORT@ counter comment "@TAG@:rx"
+	}
+}
+insert rule inet fw4 forward iifname "@LAN_IFACE@" oifname "@SIT_IFACE@" ip6 saddr @SRC@ ip6 daddr @DST@ tcp sport @SPORT@ tcp dport @DPORT@ ct direction original ct state established ct mark @CT_MARK@ meta mark @META_MARK@ counter accept comment "@TAG@"
+insert rule inet fw4 forward iifname "@SIT_IFACE@" oifname "@LAN_IFACE@" ip6 saddr @DST@ ip6 daddr @SRC@ tcp sport @DPORT@ tcp dport @SPORT@ ct direction reply ct state established ct mark @CT_MARK@ counter accept comment "@TAG@"
+insert rule inet fw4 forward iifname "@LAN_IFACE@" oifname "@SIT_IFACE@" ip6 saddr @SRC@ ip6 daddr @DST@ tcp sport @SPORT@ tcp dport @DPORT@ ct direction original ct state new ct mark @CT_MARK@ meta mark @META_MARK@ counter accept comment "@TAG@"

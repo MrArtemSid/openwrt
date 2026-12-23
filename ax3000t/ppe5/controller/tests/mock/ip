@@ -1,0 +1,26 @@
+#!/bin/sh
+# Test-only ip mock.
+set -u
+printf '%s\n' "$*" >> "${MOCK_STATE:-/tmp}/ip.log" 2>/dev/null || :
+case "$*" in
+	link\ show\ dev\ *)
+		dev=${4:-}
+		if [ -f "${MOCK_STATE:-/dev/null}/link_fail" ] || [ -z "$dev" ]; then
+			exit 1
+		fi
+		printf '2: %s: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n' "$dev"
+		exit 0
+		;;
+	-6\ route\ get\ *)
+		if [ -f "${MOCK_STATE:-/dev/null}/route_down" ]; then
+			exit 1
+		fi
+		dev=6in4-henet
+		if [ -r "${MOCK_STATE:-/dev/null}/route_dev" ]; then
+			dev=$(cat "${MOCK_STATE:-/dev/null}/route_dev")
+		fi
+		printf '2001:db8::443 from 2001:470:1f00:1::2 dev %s src 2001:470:1f00:1::2 metric 1024 pref medium\n' "$dev"
+		exit 0
+		;;
+esac
+exit 1
