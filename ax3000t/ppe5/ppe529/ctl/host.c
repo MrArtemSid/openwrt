@@ -121,6 +121,7 @@ static int nwmb, ndma;
 static int tc, busy, pending, mode, calls, events;
 static unsigned long jiffies;
 static char trace[10];
+static unsigned long trace_at[10];
 struct timer_list { void (*fn)(struct timer_list *); unsigned long expires; };
 static struct timer_list *armed;
 #define from_timer(v,t,f) ((struct ppe53_lease *)(t))
@@ -208,6 +209,7 @@ static void setup(int path)
     eth=(struct mtk_eth){.soc=&soc,.ppe={engines,engines+1}};
     en=dis=ext=gen4=gen6=nbar=calls=mode=events=busy=pending=nwmb=ndma=0;
     memset(trace,0,sizeof(trace)); jiffies=1000; init_net=(struct net){.ct.sysctl_checksum=1}; tick=12;
+    memset(trace_at,0,sizeof(trace_at));
     tx=ram[path==1][TX]; rx=ram[0][RX];
     ct=(struct nf_conn){.status=IPS_CONFIRMED|IPS_ASSURED|IPS_SEEN_REPLY|IPS_NAT_DONE_MASK,
         .zone.dir=3,.proto.tcp.state=TCP_CONNTRACK_ESTABLISHED,.net=&init_net,
@@ -263,6 +265,7 @@ static void record(struct mtk_ppe *ppe)
 {
     assert(ppe_lock && tc && rtnl && armed && armed->expires==1010);
     assert(events<8 && ndma==events+1 && nwmb>=1);
+    if (events < 10) trace_at[events] = jiffies;
     u32 tximage[24]={0x23d0410c,0x20010db8,65536,0,2,0x20010db8,131072,0,2,
         (49061u<<16)|443,0xc0000201,0xc6336402,0x4000b161,0x10002,0xf08303,
         0x10000,0x00005e00,0x53040000,0x00005e00,0x53030000};
@@ -321,7 +324,7 @@ static void schedule_timeout_interruptible(int t)
         spin_unlock_bh(&ppe_lock);
     }
     if (mode==33) event_seq++;
-    if (mode>=36 && mode!=37 && jiffies==1001) {
+    if (mode>=36 && mode<=41 && mode!=37 && jiffies==1001) {
         unsigned long ev=mode==40 ? NETEVENT_REDIRECT : NETEVENT_NEIGH_UPDATE;
         contended=mode==38;
         assert(ppe53_netevent(NULL,ev,null_event ? NULL : &update)==NOTIFY_DONE);
@@ -339,6 +342,19 @@ static void schedule_timeout_interruptible(int t)
     if (mode==25) ct.status |= IPS_HW_OFFLOAD;
     if (mode==26) {ct.mark=0;jiffies=armed->expires;}
     if (mode==29) {ppe53_engine_revoke(NULL,0);armed->fn(armed);}
+    if (mode>=42 && jiffies==1001) {
+        if (mode==42 || mode==45 || mode==46 || mode==48)
+            ct.proto.tcp.state=TCP_CONNTRACK_FIN_WAIT;
+        if (mode==43) ct.proto.tcp.state=TCP_CONNTRACK_CLOSE;
+        if (mode==44) ct.proto.tcp.state=TCP_CONNTRACK_SYN_SENT;
+        if (mode==45)
+            tx[0]=(tx[0]&~MTK_FOE_IB1_STATE)|
+                  FIELD_PREP(MTK_FOE_IB1_STATE,MTK_FOE_STATE_FIN);
+    }
+    if (mode==46 && jiffies==1002)
+        ppe53_engine_revoke(NULL,-ESHUTDOWN);
+    if (mode==48 && jiffies==1002)
+        ct.proto.tcp.seen[0].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
     if (jiffies==armed->expires && mode!=13) armed->fn(armed);
 }
 static void check(const char *name,int expected,const char *order)
@@ -360,11 +376,11 @@ static void check(const char *name,int expected,const char *order)
     if (mode==11) assert(!strcmp(why,"publish_failed"));
     if (mode==30) assert(!strcmp(why,"entry_changed"));
     if (!rc) assert(!strcmp(why,"none"));
-    if (mode>=36) {
+    if (mode>=36 && mode<=41) {
         assert(diag.neigh_filtered==(expected==0 || mode==41));
         assert(!!diag.neigh_revoke==(expected==-EHOSTUNREACH));
     }
-    if (mode>=36 && expected==-EHOSTUNREACH) {
+    if (mode>=36 && mode<=41 && expected==-EHOSTUNREACH) {
         const char *want=mode==37 ? "unscoped" : mode==38 ? "contended" :
             mode==39 ? "unknown" : update.tbl==&nd_tbl ? "ndp_client" : "arp_gateway";
         if (strcmp(why,"revoked") || strcmp(detail,want)) {
@@ -381,6 +397,14 @@ static void check(const char *name,int expected,const char *order)
     if (!strcmp(name,"owned alias")) assert(diag.tc_owner && !strcmp(diag.bucket,"alias_3t"));
     if (rc!=expected || strcmp(trace,order)) {
         fprintf(stderr,"%s mode=%d rc=%d expected=%d trace=%s expected=%s\n",name,mode,rc,expected,trace,order);abort();
+    }
+    if (mode==42 || mode==43 || mode==45) {
+        assert(trace_at[2]==1003 && trace_at[3]==1003);
+        assert(!strcmp(why,"revoked") && !strcmp(detail,"teardown_drain"));
+    }
+    if (mode==44 || mode==46 || mode==48) {
+        assert(trace_at[2]==(mode==44?1001:1002));
+        assert(trace_at[3]==trace_at[2]);
     }
     assert(!ppe_lock && !tc && !armed && !hw_lock && !ppe53_owner && en==dis);
     assert(!engines[0].lab_busy && !engines[1].lab_busy && !engines[0].lab_active && !engines[1].lab_active);
@@ -503,6 +527,17 @@ int main(void)
     }
     RUN(1,34,0,"TRrt");
     RUN(1,33,-ESTALE,"TRrt");
+    /* Bounded teardown drain: CT FIN/CLOSE never admits a new lease, keeps
+     * the published entries for the drain window (incl. hardware FIN state),
+     * and still fails closed on non-teardown states or external revoke. */
+    DENY("closing admission fin_wait",EINVAL,ct.proto.tcp.state=TCP_CONNTRACK_FIN_WAIT);
+    DENY("closing admission close",EINVAL,ct.proto.tcp.state=TCP_CONNTRACK_CLOSE);
+    RUN(1,42,-EBUSY,"TRrt");
+    RUN(1,43,-EBUSY,"TRrt");
+    RUN(1,45,-EBUSY,"TRrt");
+    RUN(1,44,-EBUSY,"TRrt");
+    RUN(1,46,-ESHUTDOWN,"TRrt");
+    RUN(1,48,-EBUSY,"TRrt");
     neigh_cases();
     printf("TOTAL %d PASS userspace-only injected boundary, private RAM\n",cases);
 #endif

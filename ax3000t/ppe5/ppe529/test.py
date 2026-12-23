@@ -7,7 +7,7 @@ ctl = here/'ctl'
 k = (Path(sys.argv[1]) if len(sys.argv)>1 else here/'linux-6.12.112').resolve()
 script = ctl/'test_engine.py'
 assert hashlib.sha256(script.read_bytes()).hexdigest()=='e7497b8e32c2d196ae9b42e51d37c5c1cad109faffff8786168c56d4d778597a'
-assert hashlib.sha256((ctl/'host.c').read_bytes()).hexdigest()=='bef6ba1204a040621c3b5e88096b1a0fa50ff2387ad6096d9a39076deed4a7bf'
+assert hashlib.sha256((ctl/'host.c').read_bytes()).hexdigest()=='e85f09fb542f672000ad7ad6447b78a4b4a8799840a4f551b5e65ada3dccbfad'
 sys.argv=[str(script),str(k)]
 ctx={'__file__':str(script)}
 exec(compile(script.read_text().split('with tempfile.TemporaryDirectory(',1)[0],str(script),'exec'),ctx)
@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory(dir=here) as t:
     reports=[]
     for cc in ['gcc','clang']:
         exe=w/cc
-        flags=[cc,'-std=gnu11','-O2','-Wall','-Wextra','-Werror','-Wno-sign-compare','-Wno-unused-parameter','-Wno-unused-function','-fno-strict-aliasing','-fno-omit-frame-pointer','-no-pie','-fsanitize=address,undefined','-fno-sanitize-recover=all','-pthread','-I',w]
+        flags=[cc,'-std=gnu11','-O2','-Wall','-Wextra','-Werror','-Wno-sign-compare','-Wno-unused-parameter','-Wno-unused-function','-fno-strict-aliasing','-fno-omit-frame-pointer','-no-pie','-fsanitize=address,undefined','-fno-sanitize-recover=all','-pthread','-DPPE53_DRAIN_MS=20','-I',w]
         base_host=(ctl/'host.c').read_text().replace('in=(struct ppe53_input){.flow=', 'in=(struct ppe53_input){.policy_epoch=nf_ingress_diag_epoch(),.flow=').replace('int main(void)\n{','int main(void)\n{\n    assert(!ppe515_listen());').replace('rximage[20]=0x5f050000;', 'rximage[20]=0xffc50000;')
         (w/'base.c').write_text(base_host)
         subprocess.run([*flags,'-I',ctl,w/'base.c','-o',exe],cwd=w,env=env,check=True)

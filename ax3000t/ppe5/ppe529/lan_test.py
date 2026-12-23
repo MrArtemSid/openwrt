@@ -7,7 +7,7 @@ ctl = here/'ctl'
 k = (Path(sys.argv[1]) if len(sys.argv)>1 else here/'linux-6.12.112').resolve()
 script = ctl/'test_engine.py'
 assert hashlib.sha256(script.read_bytes()).hexdigest()=='e7497b8e32c2d196ae9b42e51d37c5c1cad109faffff8786168c56d4d778597a'
-assert hashlib.sha256((ctl/'host.c').read_bytes()).hexdigest()=='bef6ba1204a040621c3b5e88096b1a0fa50ff2387ad6096d9a39076deed4a7bf'
+assert hashlib.sha256((ctl/'host.c').read_bytes()).hexdigest()=='e85f09fb542f672000ad7ad6447b78a4b4a8799840a4f551b5e65ada3dccbfad'
 sys.argv=[str(script),str(k)]
 ctx={'__file__':str(script)}
 exec(compile(script.read_text().split('with tempfile.TemporaryDirectory(',1)[0],str(script),'exec'),ctx)

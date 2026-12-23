@@ -362,6 +362,20 @@ int main(void)
     check("alloc rx unrelated static",0,"TRrt");assert(ram[0][RX^1][0]==(0x03d0417a|MTK_FOE_IB1_STATIC));
     ppe56_lab_armed=0;
     puts("PASS free-slot RX allocation and residue rejection");
+    /* Bounded FIN/CLOSE drain (PPE5.30): closing CT cannot admit, but keeps
+     * the published pair for the bounded drain (incl. hardware FIN state);
+     * non-teardown CT/BE_LIBERAL and external revoke still abort at once. */
+    ppe56_lab_armed=1;
+    DENY("closing admission fin_wait",EINVAL,ct.proto.tcp.state=TCP_CONNTRACK_FIN_WAIT);
+    DENY("closing admission close",EINVAL,ct.proto.tcp.state=TCP_CONNTRACK_CLOSE);
+    RUN(1,42,-EBUSY,"TRrt");
+    RUN(1,43,-EBUSY,"TRrt");
+    RUN(1,45,-EBUSY,"TRrt");
+    RUN(1,44,-ESTALE,"TRrt");
+    RUN(1,46,-ESHUTDOWN,"TRrt");
+    RUN(1,48,-ESTALE,"TRrt");
+    ppe56_lab_armed=0;
+    puts("PASS bounded FIN/CLOSE teardown drain, fail-closed non-teardown/external revoke");
     sweep(false);sweep(true);lifecycle();negative();tc_sync_tests();
     assert(!ppe56_lab_armed && ppe53_engine_interlock()==-EOPNOTSUPP);
     puts("PASS interlock=closed FOE-writes=0 hardware=NOT_TESTED");

@@ -1,0 +1,338 @@
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.c b/drivers/net/ethernet/mediatek/mtk_ppe.c
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -782,12 +782,25 @@
+ 	return f->saddr.s6_addr32[0] == htonl(0x20010470);
+ }
+ 
+-static bool mtk_6rd_established(struct nf_conn *ct, const struct flowi6 *f)
++static bool mtk_6rd_ct_state(struct nf_conn *ct, const struct flowi6 *f,
++			     bool closing)
+ {
+ 	unsigned long required = IPS_CONFIRMED | IPS_SEEN_REPLY | IPS_ASSURED;
+ 	unsigned long status = READ_ONCE(ct->status);
++	u8 state = READ_ONCE(ct->proto.tcp.state);
++	bool state_ok;
++
++	if (closing)
++		state_ok = state == TCP_CONNTRACK_FIN_WAIT ||
++			   state == TCP_CONNTRACK_CLOSE_WAIT ||
++			   state == TCP_CONNTRACK_LAST_ACK ||
++			   state == TCP_CONNTRACK_TIME_WAIT ||
++			   state == TCP_CONNTRACK_CLOSE;
++	else
++		state_ok = state == TCP_CONNTRACK_ESTABLISHED;
+ 
+-	return (status & required) == required &&
++	return state_ok &&
++	       (status & required) == required &&
+ 	       !(status & ~(required | IPS_NAT_DONE_MASK)) &&
+ 	       nf_ct_net(ct) == &init_net && !ct->master &&
+ 	       READ_ONCE(ct->mark) == (mtk_6rd_he(f) ? MTK_6RD_HE_MARK : MTK_6RD_MARK) &&
+@@ -798,10 +811,25 @@
+ 	       mtk_6rd_tuple(nf_ct_tuple(ct, IP_CT_DIR_REPLY), f, true) &&
+ 	       !((READ_ONCE(ct->proto.tcp.seen[0].flags) |
+ 		  READ_ONCE(ct->proto.tcp.seen[1].flags)) & IP_CT_TCP_FLAG_BE_LIBERAL) &&
+-	       READ_ONCE(ct->proto.tcp.state) == TCP_CONNTRACK_ESTABLISHED &&
+ 	       nf_ct_expires(ct) > 3 * HZ;
+ }
+ 
++static bool mtk_6rd_established(struct nf_conn *ct, const struct flowi6 *f)
++{
++	return mtk_6rd_ct_state(ct, f, false);
++}
++
++/* Bounded FIN/CLOSE drain: identical strict CT invariants, but accept a
++ * legitimate TCP teardown state reached after FIN/RST on the offloaded flow.
++ * Admission still requires IPS_ESTABLISHED (mtk_6rd_established).  CLOSE is
++ * included because fw4 rejecting a FIN/retransmission may move the pinned CT
++ * directly to TCP_CONNTRACK_CLOSE via nf_conntrack_tcp_set_closing().
++ */
++static bool mtk_6rd_closing(struct nf_conn *ct, const struct flowi6 *f)
++{
++	return mtk_6rd_ct_state(ct, f, true);
++}
++
+ /* The hook never authorizes forwarding. Require two actual forwarded ACKs
+  * from the same confirmed CT; neither marks nor table occupancy suffice.
+  */
+diff --git a/drivers/net/ethernet/mediatek/ppe53_engine.inc b/drivers/net/ethernet/mediatek/ppe53_engine.inc
+--- a/drivers/net/ethernet/mediatek/ppe53_engine.inc
++++ b/drivers/net/ethernet/mediatek/ppe53_engine.inc
+@@ -16,6 +16,8 @@
+ 	const struct ppe53_input *in;
+ 	struct ppe53_leg leg[PPE53_COUNT];
+ 	unsigned long deadline;
++	/* Nonzero only after a legitimate TCP teardown (FIN/CLOSE) was seen. */
++	unsigned long drain_deadline;
+ 	int gen4, gen6, result;
+ 	unsigned int published;
+ 	/* Value snapshot from the revalidated underlay. No neighbour pointers. */
+@@ -24,6 +26,15 @@
+ 	const char *revoke_detail;
+ };
+ 
++/* Bound the post-FIN teardown drain.  A closing flow keeps its published
++ * entries briefly so the final data/FIN packets (already queued or in the
++ * PPE/WDMA pipeline, or a late reordered/retransmitted tail) are forwarded
++ * before the synchronous revoke clears them.  Never exceeds the lease.
++ */
++#ifndef PPE53_DRAIN_MS
++#define PPE53_DRAIN_MS 200
++#endif
++
+ /* PPE5.18: defensive revocations are reason-tagged and counted under
+  * ppe_lock. They reuse the existing withdraw/clear path, never add writes.
+  */
+@@ -43,17 +54,18 @@
+  */
+ static unsigned int ppe53_quarantine;
+ 
+-static bool ppe53_strict(const struct ppe53_input *in)
++static bool ppe53_strict_ex(const struct ppe53_input *in, bool closing)
+ {
+ 	const struct flowi6 *f = &in->flow;
+ 	struct nf_conn *ct = in->ct;
+ 	struct mtk_6rd_probe fixed = {};
++	bool ok;
+ 
+ 	if (!ct || !in->tx || !in->rx || in->conflict || !in->epoch ||
+ 	    in->lan <= 0 || in->sit <= 0 || in->lan == in->sit ||
+ 	    !is_valid_ether_addr(in->client_mac) || f->flowi6_proto != IPPROTO_TCP ||
+ 	    f->fl6_sport != htons(49061) || f->fl6_dport != htons(443) ||
+-	    ipv6_addr_equal(&f->saddr, &f->daddr) || !mtk_6rd_established(ct, f) ||
++	    ipv6_addr_equal(&f->saddr, &f->daddr) ||
+ 	    nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL)->dst.dir != IP_CT_DIR_ORIGINAL ||
+ 	    nf_ct_tuple(ct, IP_CT_DIR_REPLY)->dst.dir != IP_CT_DIR_REPLY ||
+ 	    !READ_ONCE(init_net.ct.sysctl_checksum) ||
+@@ -62,18 +74,39 @@
+ 	    READ_ONCE(nf_tcp_pernet(&init_net)->tcp_be_liberal) ||
+ 	    READ_ONCE(nf_tcp_pernet(&init_net)->tcp_ignore_invalid_rst))
+ 		return false;
++	if (closing)
++		ok = mtk_6rd_closing(ct, f);
++	else
++		ok = mtk_6rd_established(ct, f);
++	if (!ok)
++		return false;
+ 	if (mtk_6rd_he(f))
+ 		return (ntohl(f->daddr.s6_addr32[0]) >> 29) == 1;
+ 	mtk_6rd_flow(&fixed);
++	if (closing)
++		return mtk_6rd_closing(ct, &fixed.flow);
+ 	return mtk_6rd_established(ct, &fixed.flow);
+ }
+ 
++static bool ppe53_strict(const struct ppe53_input *in)
++{
++	return ppe53_strict_ex(in, false);
++}
++
++/* Same strict invariants as ppe53_strict, but tolerating a CT that already
++ * moved into TCP teardown after FIN/CLOSE.  Never used for admission.
++ */
++static bool ppe53_teardown(const struct ppe53_input *in)
++{
++	return ppe53_strict_ex(in, true);
++}
++
+ /* No ingress hooks, even on a different device, is always safe. With active
+  * ingress hooks (stock fw4 flowtable) allow only when the patched
+  * nft_flow_offload module claimed the exclusion capability AND the strict
+  * target CT carries one of the lab 6RD protected marks. Otherwise fail closed.
+  */
+-static bool ppe53_no_ingress(const struct ppe53_input *in)
++static bool ppe53_no_ingress(const struct ppe53_input *in, bool closing)
+ {
+ 	struct net_device *dev;
+ 	u32 mark;
+@@ -87,14 +120,14 @@
+ 		mark = READ_ONCE(in->ct->mark);
+ 		if (!nf_flowtable_protected_mark(mark))
+ 			return false;
+-		if (!ppe53_strict(in))
++		if (closing ? !ppe53_teardown(in) : !ppe53_strict(in))
+ 			return false;
+ 		return nf_flowtable_protected_active();
+ 	}
+ 	return true;
+ }
+ 
+-static bool ppe53_valid(struct ppe53_lease *l)
++static bool ppe53_valid(struct ppe53_lease *l, bool closing)
+ {
+ 	struct mtk_eth *eth = l->eth;
+ 	int i;
+@@ -107,7 +140,7 @@
+ 	    eth->soc->foe_entry_size != MTK_FOE_ENTRY_V2_SIZE || eth->ppe[0] == eth->ppe[1] ||
+ 	    test_bit(MTK_RESETTING, &eth->state) ||
+ 	    l->gen4 != rt_genid_ipv4(&init_net) || l->gen6 != rt_genid_ipv6(&init_net) ||
+-	    !ppe53_strict(l->in))
++	    (closing ? !ppe53_teardown(l->in) : !ppe53_strict(l->in)))
+ 		return false;
+ 	for (i = 0; i < 2; i++) {
+ 		struct mtk_ppe *ppe = eth->ppe[i];
+@@ -330,18 +363,19 @@
+ 	return false;
+ }
+ 
+-static bool ppe53_check(struct ppe53_lease *l, bool first)
++static bool ppe53_check(struct ppe53_lease *l, bool first, bool closing)
+ {
+ 	int i;
+ 
+-	if (!ppe53_valid(l))
++	if (!ppe53_valid(l, closing))
+ 		return ppe57_fail(l, "lease_invalid", "before_check");
+ 	for (i = 0; i < PPE53_COUNT; i++) {
+ 		struct ppe53_leg *leg = &l->leg[i];
+ 		struct mtk_6rd_hit hit;
+ 
+ 		if (i < l->published) {
+-			if (!ppe53_owned(leg, false))
++			/* Drain also accepts the hardware FIN state on a leg. */
++			if (!ppe53_owned(leg, closing))
+ 				return ppe57_fail(l, "ownership_lost", i ? "rx" : "tx");
+ 			continue;
+ 		}
+@@ -365,7 +399,7 @@
+ 	}
+ 	if (!ppe53_exclusive(l))
+ 		return ppe57_fail(l, "bucket_conflict", "alias_or_sibling");
+-	return ppe53_valid(l) || ppe57_fail(l, "lease_invalid", "after_check");
++	return ppe53_valid(l, closing) || ppe57_fail(l, "lease_invalid", "after_check");
+ }
+ 
+ static void ppe53_cancel_locked(struct mtk_eth *eth, int reason)
+@@ -597,7 +631,7 @@
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	if (ppe53_owner == l)
+-		ppe53_cancel_locked(l->eth, ppe53_check(l, false) ? 0 : -ESTALE);
++		ppe53_cancel_locked(l->eth, ppe53_check(l, false, false) ? 0 : -ESTALE);
+ 	spin_unlock_bh(&ppe_lock);
+ }
+ 
+@@ -606,14 +640,14 @@
+ 	int i;
+ 
+ 	lockdep_assert_held(&ppe_lock);
+-	if (!ppe53_check(l, false))
++	if (!ppe53_check(l, false, false))
+ 		return -ESTALE;
+ 	l->deadline = jiffies + msecs_to_jiffies(l->in->lease_ms ?: 100);
+ 	mod_timer(&l->timer, l->deadline);
+ 	for (i = 0; i < PPE53_COUNT; i++) {
+ 		struct ppe53_leg *leg = &l->leg[i];
+ 
+-		if (!ppe53_check(l, false) || time_after_eq(jiffies, l->deadline))
++		if (!ppe53_check(l, false, false) || time_after_eq(jiffies, l->deadline))
+ 			return -ESTALE;
+ 		if (signal_pending(current))
+ 			return -EINTR;
+@@ -630,16 +664,16 @@
+ 		l->eth->ppe[i]->lab_busy = true;
+ 		l->eth->ppe[i]->lab_active = true;
+ 	}
+-	return ppe53_check(l, false) && !time_after_eq(jiffies, l->deadline) ? 0 : -ESTALE;
++	return ppe53_check(l, false, false) && !time_after_eq(jiffies, l->deadline) ? 0 : -ESTALE;
+ }
+ 
+ static int ppe53_revalidate(struct ppe53_lease *l, const struct ppe53_route *route,
+-			    ppe53_resolve_fn resolve)
++			    ppe53_resolve_fn resolve, bool closing)
+ {
+ 	struct ppe53_route check = {};
+ 	int err;
+ 
+-	if (!ppe53_no_ingress(l->in))
++	if (!ppe53_no_ingress(l->in, closing))
+ 		return -EBUSY;
+ 	err = resolve(l->eth, l->in, &check);
+ 	if (err)
+@@ -669,7 +703,7 @@
+ 	l.gen4 = rt_genid_ipv4(&init_net);
+ 	l.gen6 = rt_genid_ipv6(&init_net);
+ 	ppe53_owner = &l;
+-	if (!ppe53_valid(&l)) {
++	if (!ppe53_valid(&l, false)) {
+ 		ppe53_owner = NULL;
+ 		goto unlock;
+ 	}
+@@ -685,7 +719,7 @@
+ 		err = -ESTALE;
+ 		goto cancel;
+ 	}
+-	err = ppe53_no_ingress(in) ? resolve(eth, in, &route) : -EBUSY;
++	err = ppe53_no_ingress(in, false) ? resolve(eth, in, &route) : -EBUSY;
+ 	if (err > 0)
+ 		err = -EINVAL;
+ 	if (!err)
+@@ -693,9 +727,9 @@
+ 	spin_lock_bh(&ppe_lock);
+ 	if (err)
+ 		ppe57_fail(&l, "path_failed", "resolve_or_build");
+-	if (!err && !ppe53_check(&l, true))
++	if (!err && !ppe53_check(&l, true, false))
+ 		err = -ESTALE;
+-	if (!err && !ppe53_check(&l, false))
++	if (!err && !ppe53_check(&l, false, false))
+ 		err = -ESTALE;
+ 	if (!err)
+ 		err = ppe53_engine_interlock();
+@@ -709,7 +743,7 @@
+ 			staged = "wed_get";
+ 	}
+ 	if (!err)
+-		err = ppe53_revalidate(&l, &route, resolve);
++		err = ppe53_revalidate(&l, &route, resolve, false);
+ 	spin_lock_bh(&ppe_lock);
+ 	if (err)
+ 		ppe57_fail(&l, err == -ESTALE ? "route_changed" : "path_failed", staged);
+@@ -727,14 +761,44 @@
+ 		spin_lock_bh(&ppe_lock);
+ 		if (ppe53_owner != &l)
+ 			break;
++		if (l.drain_deadline &&
++		    time_after_eq(jiffies, l.drain_deadline)) {
++			l.revoke_detail = "teardown_drain";
++			err = -EBUSY;
++			break;
++		}
+ 		spin_unlock_bh(&ppe_lock);
+-		err = signal_pending(current) ? -EINTR : ppe53_revalidate(&l, &route, resolve);
++		if (signal_pending(current)) {
++			err = -EINTR;
++		} else {
++			err = ppe53_revalidate(&l, &route, resolve,
++					       l.drain_deadline != 0);
++			if (!l.drain_deadline && ppe53_teardown(l.in)) {
++				int derr = ppe53_revalidate(&l, &route,
++							    resolve, true);
++
++				if (!derr) {
++					l.drain_deadline = jiffies +
++						msecs_to_jiffies(PPE53_DRAIN_MS);
++					if (time_after_eq(l.drain_deadline, l.deadline))
++						l.drain_deadline = l.deadline;
++					err = 0;
++				} else if (derr != -EBUSY) {
++					err = derr;
++				}
++			}
++		}
+ 		spin_lock_bh(&ppe_lock);
+ 		if (ppe53_owner != &l)
+ 			break;
+ 		if (err == -ESTALE)
+ 			ppe57_fail(&l, "route_changed", "lease");
+-		if (err || !ppe53_check(&l, false)) {
++		if (!err && l.drain_deadline &&
++		    time_after_eq(jiffies, l.drain_deadline)) {
++			l.revoke_detail = "teardown_drain";
++			err = -EBUSY;
++		}
++		if (err || !ppe53_check(&l, false, l.drain_deadline != 0)) {
+ 			err = err ?: -ESTALE;
+ 			break;
+ 		}
