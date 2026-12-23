@@ -46,3 +46,42 @@ by 36 RX and 4 TX packets. Both 2 MiB HTTPS ranges matched. The lease ended
 with `-EHOSTUNREACH` and an event change, not a clean timeout. No independent
 wire capture, sustained CPU result or Wi-Fi tunnel forwarding claim. An
 unrelated neighbour update is a hypothesis, not a confirmed root cause.
+
+
+## PPE5.16–5.29: Wi-Fi verified pair and coexistence fixes
+
+`0003-ppe529-lab.patch` is an incremental kernel patch on top of PPE5.8 and
+PPE5.15. It adds the MT7981 Wi-Fi station path check, free-way RX allocation,
+WED reference coexistence, bounded hold leases, flowguard protected marks,
+policy/TC revocation and the source changes for the verified lab image. The
+package-side module patches are in [ppe529/modules](ppe529/modules/README.md)
+and the kernel host-boundary rechecks in [ppe529](ppe529/README.md).
+
+Two coexistence fixes are included:
+
+* **Unrelated bucket occupants are allowed.** `mtk_6rd_lookup()` and
+  `ppe53_exclusive()` no longer reject every live/static entry sharing the
+  four-way hash bucket or its 3T alias bucket. They reject only a real inner
+  3-tuple sibling (same inner addresses and packet type) or a matching inner
+  5-tuple; unrelated learned/static rows stay untouched. Primary 5-tuple
+  candidates still require strict SP/type/state/age/tuple checks.
+* **Routine WED station records no longer revoke a lease.** Only BASIC
+  connect/disconnect/security changes and malformed station records invalidate
+  the pair. Routine non-basic BA/WTBL/KEY append records update the diagnostic
+  counters but keep an active lease alive.
+
+The MT7981 RX Wi-Fi entry stores the wildcard `0x3ff` in `winfo` as the stock
+forwarded path does; the actual station index returned by the synchronous
+station sample remains admission proof only. Hardware PPE5.28 testing on the
+AX3000T over Wi-Fi transferred a 30 MiB TLS range under an active hold lease
+with both 6RD entries in `BND` state; RX/TX PPE counters increased in both
+directions and the entries were cleared when the connection closed. This is
+still a lab-only writer, not a production WAN controller; no private network
+identifiers, keys, profiles or firmware are included here.
+
+Tests (after applying `0001`, `0002`, `0003` to the prepared kernel tree):
+
+```sh
+cd ax3000t/ppe5/ppe529
+./run.sh /path/to/linux-6.12.112
+```
