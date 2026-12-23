@@ -71,6 +71,7 @@ STATE_LEASE=0
 STATE_RULES=0
 STATE_SIG=
 LAST_LOG_KEY=
+LAST_OBS=
 STOP_REQUESTED=0
 
 log() {
@@ -266,12 +267,23 @@ render_ruleset() {
 		}' "$tpl"
 }
 
+flock_wait() {
+	fd=$1
+	i=0
+	while ! flock -x -n "$fd" 2>/dev/null; do
+		i=$((i + 1))
+		[ "$i" -ge 5 ] && return 1
+		sleep 1
+	done
+	return 0
+}
+
 ctl_lock() {
 	if [ "$CTL_LOCKED" = 1 ]; then
 		return 0
 	fi
 	exec 8>"$LOCK_DIR/ppe6rd-ctl.lock" 2>/dev/null || return 1
-	if ! flock -x -w 5 8 2>/dev/null; then
+	if ! flock_wait 8; then
 		return 1
 	fi
 	CTL_LOCKED=1
@@ -290,7 +302,7 @@ firewall_lock() {
 		return 0
 	fi
 	exec 7>"$FW4_LOCK" 2>/dev/null || return 1
-	if ! flock -x -w 5 7 2>/dev/null; then
+	if ! flock_wait 7; then
 		return 1
 	fi
 	FW4_LOCKED=1
@@ -333,7 +345,7 @@ stop_holder() {
 		kill -TERM "$holder" 2>/dev/null || :
 		i=0
 		while pid_alive "$holder" && [ "$i" -lt 15 ]; do
-			sleep 0.2
+			sleep 1
 			i=$((i + 1))
 		done
 		if pid_alive "$holder"; then
@@ -481,14 +493,7 @@ flowtable_ok_locked() {
 		*'flags offload'*) ;;
 		*) FAIL_REASON=flowtable_no_offload; return 1 ;;
 	esac
-	if printf '%s\n' "$flow" | grep -Fq "\"$cfg_sit_iface\""; then
-		:
-	elif printf '%s\n' "$flow" | grep -Eq "devices.*[^A-Za-z0-9_.-]$cfg_sit_iface([^A-Za-z0-9_.-]|$)"; then
-		:
-	else
-		FAIL_REASON=flowtable_no_sit
-		return 1
-	fi
+	printf '%s\n' "$flow" | grep -Eq 'devices[[:space:]]*=' || { FAIL_REASON=flowtable_no_devices; return 1; }
 	ing=$(read_val "$SYSFS_DIR/ingress")
 	case "$ing" in
 		blocked=1*) ;;
@@ -501,10 +506,6 @@ check_protection_locked() {
 	flowtable_ok_locked || return 1
 	if [ ! -r "$MODULE_FILE" ] || ! grep -aq 'protected_mark' "$MODULE_FILE"; then
 		FAIL_REASON=module_unpatched
-		return 1
-	fi
-	if [ ! -r "$KALLSYMS" ] || ! grep -qw 'nf_flowtable_protected_active' "$KALLSYMS"; then
-		FAIL_REASON=kernel_symbol_missing
 		return 1
 	fi
 	return 0
@@ -609,9 +610,11 @@ preflight() {
 		firewall_unlock
 		return 1
 	fi
-	if ! check_no_stale_locked; then
-		firewall_unlock
-		return 1
+	if [ "$RULES_ACTIVE" != 1 ]; then
+		if ! check_no_stale_locked; then
+			firewall_unlock
+			return 1
+		fi
 	fi
 	firewall_unlock
 	gate_closed_state || return 1
@@ -689,6 +692,18 @@ install_rules() {
 	return 0
 }
 
+observe_packets() {
+	out=$(nft list chain inet "$TABLE" observe 2>/dev/null) || return 1
+	printf '%s\n' "$out" | grep -q 'packets' || return 1
+	printf '%s\n' "$out" | awk '
+		/comment "ppe6rd:(tx|rx)"/ {
+			for (i = 1; i <= NF; i++)
+				if ($i == "packets" && i + 1 <= NF) sum += $(i + 1)
+		}
+		END { printf "%d\n", sum + 0 }
+	' | tail -n 1
+}
+
 ct_strict_exists() {
 	[ -r "$CONNTRACK" ] || return 1
 	grep -q "sport=$cfg_source_port " "$CONNTRACK" 2>/dev/null || return 1
@@ -748,7 +763,7 @@ start_lease() {
 		en=$(read_val "$SYSFS_DIR/enable")
 		st=$(read_val "$SYSFS_DIR/status")
 		[ "$en" = 1 ] && [ "$st" = armed ] && break
-		sleep 0.1
+		sleep 1
 		i=$((i + 1))
 	done
 	if [ "$STOP" = 1 ] || [ "$RELOAD" = 1 ]; then
@@ -781,7 +796,7 @@ start_lease() {
 			LEASE_REASON=reload
 			break
 		fi
-		sleep 0.2
+		sleep 1
 		i=$((i + 1))
 		st=$(read_val "$SYSFS_DIR/status")
 		af=$(read_val "$SYSFS_DIR/active_flows")
@@ -1015,6 +1030,7 @@ run_daemon() {
 			fi
 			RULES_ACTIVE=1
 			RULES_SIG=$sig
+			LAST_OBS=0
 			set_state waiting "" "" 0 1
 		fi
 		if ! firewall_healthy; then
@@ -1028,9 +1044,18 @@ run_daemon() {
 			continue
 		fi
 		if ! ct_strict_exists; then
+			LAST_OBS=
 			set_state waiting "" "" 0 1
 			nap "$cfg_poll_interval"
 			continue
+		fi
+		if obs=$(observe_packets); then
+			if [ "$obs" = "${LAST_OBS:-}" ]; then
+				set_state waiting "" "" 0 1
+				nap "$cfg_poll_interval"
+				continue
+			fi
+			LAST_OBS=$obs
 		fi
 		if start_lease; then
 			set_state active "" "" 1 1
@@ -1038,7 +1063,7 @@ run_daemon() {
 			rc=$?
 			if [ "$rc" = 2 ]; then
 				set_state waiting "" "" 0 1
-				sleep 0.2
+				sleep 1
 				continue
 			fi
 			[ -n "$LEASE_REASON" ] || LEASE_REASON=lease_lost

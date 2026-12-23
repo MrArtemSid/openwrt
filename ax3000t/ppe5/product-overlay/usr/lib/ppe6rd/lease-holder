@@ -32,6 +32,7 @@ writer=$!
 	i=0
 	while [ "$i" -lt 70 ]; do
 		parent_alive || break
+		kill -0 "$$" 2>/dev/null || break
 		i=$((i + 1))
 		sleep 1
 	done

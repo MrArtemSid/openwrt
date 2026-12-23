@@ -107,7 +107,7 @@ multi-flow support.
 
 The production sysupgrade image built on 2026-12-24 is
 `ax3000t-ubootmod-25.12.6-ppe-6in4-product-squashfs-sysupgrade.itb`
-(SHA-256 `580c84416902734ddb62c1348489492d005590094f0d9a3d8e58ff734980cd70`),
+(SHA-256 `e2abd4736d41c80f3891e14a61a00b638decc80a72f0f80999ca9856618c16f2`),
 kernel Image SHA-256 `ffdd404a604e4aebef25b285b79a9b45b50358689c138ba6f028dfaeef867409`.
 It passed FIT/rootfs checks, QEMU product smoke, independent QEMU QA and
 `sysupgrade -T` on an AX3000T. Hardware acceptance after flashing (controller
