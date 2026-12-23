@@ -85,3 +85,33 @@ Tests (after applying `0001`, `0002`, `0003` to the prepared kernel tree):
 cd ax3000t/ppe5/ppe529
 ./run.sh /path/to/linux-6.12.112
 ```
+
+## PPE5.30: product image, teardown drain and managed controller
+
+`0004-ppe530-fin-close-drain.patch` is an incremental kernel patch on top of
+PPE5.29. It adds a bounded 200 ms teardown drain for a closing TCP connection:
+admission still requires an ESTABLISHED flow, but a server FIN/CLOSE no longer
+clears the hardware entries before the final bytes drain. Non-teardown states,
+route/mark changes, `BE_LIBERAL` and external revocations still abort
+immediately. No exports or ABI changed; the host tests now cover the drain.
+
+The production layer is under [controller](controller/README.md) and
+[product-overlay](product-overlay/): a procd service (`/etc/init.d/ppe6rd`),
+default-disabled UCI (`/etc/config/ppe6rd`), one-owner fail-closed daemon with
+bounded `hold` lease, scoped nft rules in `fw4 forward`, and strict
+conntrack sysctl (`/etc/sysctl.d/12-ppe6rd-conntrack.conf`). The controller is
+enabled only by setting UCI `enabled='1'` with real HE source/destination
+addresses; the compiled strict matcher still requires TCP 49061->443,
+`2001:470::/32` source and protected mark `0x36524436`. It does not claim
+multi-flow support.
+
+The production sysupgrade image built on 2026-12-24 is
+`ax3000t-ubootmod-25.12.6-ppe-6in4-product-squashfs-sysupgrade.itb`
+(SHA-256 `580c84416902734ddb62c1348489492d005590094f0d9a3d8e58ff734980cd70`),
+kernel Image SHA-256 `ffdd404a604e4aebef25b285b79a9b45b50358689c138ba6f028dfaeef867409`.
+It passed FIT/rootfs checks, QEMU product smoke, independent QEMU QA and
+`sysupgrade -T` on an AX3000T. Hardware acceptance after flashing (controller
+lifecycle, FIN/CLOSE on MT7981, simultaneous Wi-Fi+LAN) remains pending; the
+operations runbook is [docs/AX3000T-6in4-PRODUCT-RUNBOOK.md](docs/AX3000T-6in4-PRODUCT-RUNBOOK.md).
+
+Apply order on the prepared kernel tree: `0001`, `0002`, `0003`, `0004`.
