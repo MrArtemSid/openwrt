@@ -1,0 +1,67 @@
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -27,6 +27,15 @@
+ #include "mesh.h"
+ #include "wme.h"
+ 
++#ifdef CPTCFG_MAC80211_PPE520_PRECLEAR_WITHDRAW
++/*
++ * Optional withdrawal-only hook exported by the PPE520 MediaTek Ethernet
++ * driver. No station identity is passed, no verdict is returned and no
++ * admission/grant operation is possible; it only invalidates offloaded state.
++ */
++extern void mtk_ppe_wifi_withdraw(void);
++#endif
++
+ /**
+  * DOC: STA information lifetime rules
+  *
+@@ -1428,6 +1437,15 @@
+ 			}
+ 		} else if (sta->sta_state == IEEE80211_STA_AUTHORIZED) {
+ 			ieee80211_vif_dec_num_mcast(sta->sdata);
++#ifdef CPTCFG_MAC80211_PPE520_PRECLEAR_WITHDRAW
++			/*
++			 * Pre-clear, withdrawal-only hook. Match the guard of the
++			 * decreasing drv_sta_state() notification below so only a
++			 * driver-visible station withdraws PPE state.
++			 */
++			if (test_sta_flag(sta, WLAN_STA_INSERTED))
++				mtk_ppe_wifi_withdraw();
++#endif
+ 			clear_bit(WLAN_STA_AUTHORIZED, &sta->_flags);
+ 
+ 			/*
+--- a/net/mac80211/Kconfig
++++ b/net/mac80211/Kconfig
+@@ -78,6 +78,20 @@
+ 	  over (possibly multi-hop) wireless links to form a single logical
+ 	  LAN.
+ 
++config MAC80211_PPE520_PRECLEAR_WITHDRAW
++	bool "Withdraw PPE520 offload before clearing station authorization"
++	depends on MAC80211
++	default n
++	help
++	  Optional withdrawal-only hook for the MediaTek PPE520 kernel
++	  driver. Immediately before mac80211 clears WLAN_STA_AUTHORIZED
++	  for an inserted station, call the exported
++	  mtk_ppe_wifi_withdraw() function. The hook takes no station
++	  identity, grants nothing and has no callback into mt76.
++
++	  This option requires a kernel that exports
++	  mtk_ppe_wifi_withdraw (PPE520). If unsure, say N.
++
+ config MAC80211_LEDS
+ 	bool "Enable LED triggers"
+ 	depends on MAC80211
+--- a/local-symbols
++++ b/local-symbols
+@@ -32,6 +32,7 @@
+ MAC80211_RC_DEFAULT=
+ MAC80211_KUNIT_TEST=
+ MAC80211_MESH=
++MAC80211_PPE520_PRECLEAR_WITHDRAW=
+ MAC80211_LEDS=
+ MAC80211_DEBUGFS=
+ MAC80211_MESSAGE_TRACING=

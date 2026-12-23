@@ -1,0 +1,263 @@
+diff -ruN a/mac80211.c b/mac80211.c
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -809,11 +809,17 @@
+ 	mt76_tx_status_check(dev, true);
+ 	mt76_wcid_cleanup(dev, &dev->global_wcid);
+ 	ieee80211_unregister_hw(hw);
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	mt76_withdraw_teardown(dev);
++#endif
+ }
+ EXPORT_SYMBOL_GPL(mt76_unregister_device);
+ 
+ void mt76_free_device(struct mt76_dev *dev)
+ {
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	mt76_withdraw_teardown(dev);
++#endif
+ 	mt76_worker_teardown(&dev->tx_worker);
+ 	if (dev->wq) {
+ 		destroy_workqueue(dev->wq);
+@@ -839,6 +845,9 @@
+ {
+ 	int i;
+ 
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	mt76_withdraw_listener_notify(dev, MT76_WITHDRAW_WCID_RESET);
++#endif
+ 	rcu_read_lock();
+ 	for (i = 0; i < ARRAY_SIZE(dev->wcid); i++) {
+ 		struct mt76_wcid *wcid;
+@@ -1640,6 +1649,9 @@
+ 
+ 	mt76_wcid_cleanup(dev, wcid);
+ 
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	mt76_withdraw_listener_notify(dev, MT76_WITHDRAW_WCID_RELEASE);
++#endif
+ 	mt76_wcid_mask_clear(dev->wcid_mask, idx);
+ 	phy->num_sta--;
+ }
+@@ -1669,6 +1681,15 @@
+ 	if (!phy)
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	if (old_state == IEEE80211_STA_AUTHORIZED &&
++	    new_state < old_state) {
++		mutex_lock(&dev->mutex);
++		mt76_withdraw_listener_notify(dev, MT76_WITHDRAW_AUTH_LOSS);
++		mutex_unlock(&dev->mutex);
++	}
++#endif
++
+ 	if (old_state == IEEE80211_STA_NOTEXIST &&
+ 	    new_state == IEEE80211_STA_NONE)
+ 		return mt76_sta_add(phy, vif, sta);
+@@ -1704,6 +1725,9 @@
+ 	struct mt76_wcid *wcid = (struct mt76_wcid *)sta->drv_priv;
+ 
+ 	mutex_lock(&dev->mutex);
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	mt76_withdraw_listener_notify(dev, MT76_WITHDRAW_PRE_RCU);
++#endif
+ 	spin_lock_bh(&dev->status_lock);
+ 	rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
+ 	spin_unlock_bh(&dev->status_lock);
+diff -ruN a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -21,6 +21,11 @@
+ mt76-$(CONFIG_PCI) += pci.o
+ mt76-$(CONFIG_NL80211_TESTMODE) += testmode.o
+ 
++ifeq ($(CONFIG_MT76_WITHDRAW_LISTENER),y)
++EXTRA_CFLAGS += -DCONFIG_MT76_WITHDRAW_LISTENER
++mt76-y += mt76_withdraw.o
++endif
++
+ mt76-usb-y := usb.o usb_trace.o
+ mt76-sdio-y := sdio.o sdio_txrx.o
+ 
+diff -ruN a/mt76.h b/mt76.h
+--- a/mt76.h
++++ b/mt76.h
+@@ -77,6 +77,32 @@
+ struct mt76_chanctx;
+ struct mt76_vif_link;
+ 
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++/* Synchronous, withdrawal-only notifications. No station, interface, WCID
++ * index or address is passed. Listeners are explicitly registered, run with
++ * dev->mutex held and in an RCU read-side critical section, and may not admit,
++ * authorize, veto, sleep or unregister themselves.
++ */
++enum mt76_withdraw_point {
++	MT76_WITHDRAW_AUTH_LOSS,
++	MT76_WITHDRAW_PRE_RCU,
++	MT76_WITHDRAW_WCID_RELEASE,
++	MT76_WITHDRAW_WCID_RESET,
++};
++
++struct mt76_withdraw_listener;
++
++struct mt76_withdraw_listener *
++mt76_withdraw_listener_register(struct mt76_dev *dev,
++				void (*notify)(void *priv,
++					       enum mt76_withdraw_point point),
++				void *priv);
++void mt76_withdraw_listener_unregister(struct mt76_withdraw_listener *listener);
++void mt76_withdraw_listener_notify(struct mt76_dev *dev,
++				   enum mt76_withdraw_point point);
++void mt76_withdraw_teardown(struct mt76_dev *dev);
++#endif
++
+ struct mt76_reg_pair {
+ 	u32 reg;
+ 	u32 value;
+diff -ruN a/mt76_withdraw.c b/mt76_withdraw.c
+--- a/mt76_withdraw.c
++++ b/mt76_withdraw.c
+@@ -0,0 +1,114 @@
++// SPDX-License-Identifier: BSD-3-Clause-Clear
++/*
++ * Synchronous, withdrawal-only mt76 listener registry.
++ *
++ * This optional object does not store anything in struct mt76_dev. Listeners
++ * are explicit, opaque allocations and are detached by unregister or by the
++ * device teardown path before the corresponding device is freed.
++ */
++#include <linux/err.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/rcupdate.h>
++#include <linux/slab.h>
++#include "mt76.h"
++
++struct mt76_withdraw_listener {
++	struct list_head list;
++	struct mt76_dev *dev;
++	void (*notify)(void *priv, enum mt76_withdraw_point point);
++	void *priv;
++	bool registered;
++};
++
++static DEFINE_MUTEX(mt76_withdraw_mutex);
++static LIST_HEAD(mt76_withdraw_listeners);
++
++struct mt76_withdraw_listener *
++mt76_withdraw_listener_register(struct mt76_dev *dev,
++				void (*notify)(void *priv,
++					       enum mt76_withdraw_point point),
++				void *priv)
++{
++	struct mt76_withdraw_listener *listener;
++
++	if (!dev || !notify)
++		return ERR_PTR(-EINVAL);
++
++	listener = kzalloc(sizeof(*listener), GFP_KERNEL);
++	if (!listener)
++		return ERR_PTR(-ENOMEM);
++
++	listener->dev = dev;
++	listener->notify = notify;
++	listener->priv = priv;
++
++	mutex_lock(&mt76_withdraw_mutex);
++	listener->registered = true;
++	list_add_tail_rcu(&listener->list, &mt76_withdraw_listeners);
++	mutex_unlock(&mt76_withdraw_mutex);
++
++	return listener;
++}
++EXPORT_SYMBOL_GPL(mt76_withdraw_listener_register);
++
++void mt76_withdraw_listener_unregister(struct mt76_withdraw_listener *listener)
++{
++	if (!listener || IS_ERR(listener))
++		return;
++
++	mutex_lock(&mt76_withdraw_mutex);
++	if (listener->registered) {
++		list_del_rcu(&listener->list);
++		listener->registered = false;
++	}
++	mutex_unlock(&mt76_withdraw_mutex);
++
++	/*
++	 * Always synchronize, even if teardown detached the listener first:
++	 * teardown may not have completed its own grace period yet.
++	 */
++	synchronize_rcu();
++	kfree(listener);
++}
++EXPORT_SYMBOL_GPL(mt76_withdraw_listener_unregister);
++
++void mt76_withdraw_listener_notify(struct mt76_dev *dev,
++				   enum mt76_withdraw_point point)
++{
++	struct mt76_withdraw_listener *listener;
++
++	lockdep_assert_held(&dev->mutex);
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(listener, &mt76_withdraw_listeners, list) {
++		if (listener->dev != dev)
++			continue;
++
++		listener->notify(listener->priv, point);
++	}
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(mt76_withdraw_listener_notify);
++
++void mt76_withdraw_teardown(struct mt76_dev *dev)
++{
++	struct mt76_withdraw_listener *listener, *next;
++	bool removed = false;
++
++	mutex_lock(&mt76_withdraw_mutex);
++	list_for_each_entry_safe(listener, next, &mt76_withdraw_listeners,
++				 list) {
++		if (listener->dev != dev)
++			continue;
++
++		list_del_rcu(&listener->list);
++		listener->registered = false;
++		removed = true;
++	}
++	mutex_unlock(&mt76_withdraw_mutex);
++
++	if (removed)
++		synchronize_rcu();
++}
+diff -ruN a/mt7915/main.c b/mt7915/main.c
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -319,6 +319,10 @@
+ 	mutex_lock(&dev->mt76.mutex);
+ 	dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
+ 	phy->omac_mask &= ~BIT_ULL(mvif->mt76.omac_idx);
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	mt76_withdraw_listener_notify(&dev->mt76,
++				      MT76_WITHDRAW_WCID_RELEASE);
++#endif
+ 	mt76_wcid_mask_clear(dev->mt76.wcid_mask, mvif->sta.wcid.idx);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+diff -ruN a/mt7915/Makefile b/mt7915/Makefile
+--- a/mt7915/Makefile
++++ b/mt7915/Makefile
+@@ -1,6 +1,9 @@
+ # SPDX-License-Identifier: BSD-3-Clause-Clear
+ 
+ EXTRA_CFLAGS += -DCONFIG_MT76_LEDS
++ifeq ($(CONFIG_MT76_WITHDRAW_LISTENER),y)
++EXTRA_CFLAGS += -DCONFIG_MT76_WITHDRAW_LISTENER
++endif
+ obj-$(CONFIG_MT7915E) += mt7915e.o
+ 
+ mt7915e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \

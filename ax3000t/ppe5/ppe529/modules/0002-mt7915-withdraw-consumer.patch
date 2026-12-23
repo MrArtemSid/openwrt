@@ -1,0 +1,74 @@
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1220,6 +1220,20 @@
+ 		mt7986_wmac_disable(dev);
+ }
+ 
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++extern void mtk_ppe_wifi_withdraw(void);
++
++static void mt7915_ppe_notify(void *priv, enum mt76_withdraw_point point)
++{
++	mtk_ppe_wifi_withdraw();
++}
++
++static void mt7915_ppe_release(void *data)
++{
++	mt76_withdraw_listener_unregister(data);
++}
++#endif
++
+ int mt7915_register_device(struct mt7915_dev *dev)
+ {
+ 	struct mt7915_phy *phy2;
+@@ -1254,6 +1268,22 @@
+ 	dev->mt76.test_ops = &mt7915_testmode_ops;
+ #endif
+ 
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	if (is_mt7981(&dev->mt76)) {
++		struct mt76_withdraw_listener *listener;
++
++		listener = mt76_withdraw_listener_register(&dev->mt76,
++							 mt7915_ppe_notify, NULL);
++		if (IS_ERR(listener)) {
++			ret = PTR_ERR(listener);
++			goto stop_hw;
++		}
++		ret = devm_add_action_or_reset(dev->mt76.dev, mt7915_ppe_release,
++					       listener);
++		if (ret)
++			goto stop_hw;
++	}
++#endif
+ 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
+ 				   ARRAY_SIZE(mt76_rates));
+ 	if (ret)
+@@ -1291,8 +1321,16 @@
+ unreg_thermal:
+ 	mt7915_unregister_thermal(&dev->phy);
+ unreg_dev:
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	if (is_mt7981(&dev->mt76))
++		mtk_ppe_wifi_withdraw();
++#endif
+ 	mt76_unregister_device(&dev->mt76);
+ stop_hw:
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	if (is_mt7981(&dev->mt76))
++		mtk_ppe_wifi_withdraw();
++#endif
+ 	mt7915_stop_hardware(dev);
+ free_phy2:
+ 	if (phy2)
+@@ -1302,6 +1340,10 @@
+ 
+ void mt7915_unregister_device(struct mt7915_dev *dev)
+ {
++#ifdef CONFIG_MT76_WITHDRAW_LISTENER
++	if (is_mt7981(&dev->mt76))
++		mtk_ppe_wifi_withdraw();
++#endif
+ 	cancel_work_sync(&dev->dump_work);
+ 	mt7915_unregister_ext_phy(dev);
+ 	mt7915_coredump_unregister(dev);

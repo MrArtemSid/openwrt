@@ -1,0 +1,19 @@
+--- a/package/kernel/mt76/Makefile
++++ b/package/kernel/mt76/Makefile
+@@ -235,6 +235,7 @@
+ define KernelPackage/mt7915e
+   $(KernelPackage/mt76-default)
+   TITLE:=MediaTek MT7915e wireless driver
++  $(if $(CONFIG_MT76_WITHDRAW_LISTENER),EXTRA_DEPENDS+= $(comma) kmod-mt76-core (=$(LINUX_VERSION).$(PKG_VERSION)-r$(PKG_RELEASE))$(comma) ppe520-kernel-withdraw (=1-r1))
+   DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +kmod-thermal +@DRIVER_11AX_SUPPORT +@KERNEL_RELAY
+   FILES:= $(PKG_BUILD_DIR)/mt7915/mt7915e.ko
+   AUTOLOAD:=$(call AutoProbe,mt7915e)
+@@ -524,7 +525,7 @@
+ 		M="$(PKG_BUILD_DIR)" \
+ 		NOSTDINC_FLAGS="$(NOSTDINC_FLAGS)" \
+ 		modules
+-	$(MAKE) -C $(PKG_BUILD_DIR)/tools
++	$(if $(CONFIG_PACKAGE_mt76-test),$(MAKE) -C $(PKG_BUILD_DIR)/tools)
+ endef
+ 
+ define Build/Install

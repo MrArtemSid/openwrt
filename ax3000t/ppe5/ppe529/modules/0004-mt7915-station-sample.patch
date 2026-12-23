@@ -1,0 +1,85 @@
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -8,6 +8,13 @@
+ #include "mt7915.h"
+ #include "mcu.h"
+ 
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
++extern bool mt7915_ppe_sta_authorized(struct ieee80211_sta *sta);
++extern void mtk_ppe_wifi_sample(const struct net_device *dev, const u8 *peer,
++				u16 idx, u8 bss, u8 queue, u8 wdma,
++				bool authorized);
++#endif
++
+ static bool mt7915_dev_running(struct mt7915_dev *dev)
+ {
+ 	struct mt7915_phy *phy;
+@@ -1774,6 +1781,24 @@
+ }
+ 
+ #ifdef CONFIG_NET_MEDIATEK_SOC_WED
++static void
++mt7915_ppe_wifi_sample(struct mt7915_dev *dev, struct ieee80211_vif *vif,
++		       struct ieee80211_sta *sta,
++		       const struct net_device *netdev, u8 queue, u8 wdma)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	u16 idx = msta->wcid.idx;
++
++	if (idx >= ARRAY_SIZE(dev->mt76.wcid) ||
++	    rcu_dereference(dev->mt76.wcid[idx]) != &msta->wcid)
++		return;
++
++	mtk_ppe_wifi_sample(netdev, sta->addr, idx, mvif->mt76.idx,
++			    queue, wdma,
++			    mt7915_ppe_sta_authorized(sta));
++}
++
+ static int
+ mt7915_net_fill_forward_path(struct ieee80211_hw *hw,
+ 			     struct ieee80211_vif *vif,
+@@ -1804,6 +1829,11 @@
+ 	else
+ 		path->mtk_wdma.wcid = 0x3ff;
+ 
++	if (is_mt7981(&dev->mt76))
++		mt7915_ppe_wifi_sample(dev, vif, sta, ctx->dev,
++				       phy->mt76->band_idx,
++				       (u8)wed->wdma_idx);
++
+ 	ctx->dev = NULL;
+ 
+ 	return 0;
+--- a/mt7915/Makefile
++++ b/mt7915/Makefile
+@@ -8,6 +8,7 @@
+ 
+ mt7915e-y := pci.o init.o dma.o eeprom.o main.o mcu.o mac.o \
+ 	     debugfs.o mmio.o
++mt7915e-$(CONFIG_NET_MEDIATEK_SOC_WED) += station.o
+ 
+ mt7915e-$(CONFIG_NL80211_TESTMODE) += testmode.o
+ mt7915e-$(CONFIG_MT798X_WMAC) += soc.o
+--- /dev/null
++++ b/mt7915/station.c
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: BSD-3-Clause-Clear
++/*
++ * Diagnostic authorization lookup for the MT7981 station identity sample.
++ *
++ * This lives in its own translation unit because mac80211's internal
++ * sta_info.h declares EWMA helpers with the same names as the mt76 headers.
++ * The authorization test matches mac80211's own port checks: the
++ * WLAN_STA_AUTHORIZED station flag via test_sta_flag().
++ */
++#include <linux/types.h>
++#include <net/mac80211.h>
++#include <sta_info.h>
++
++bool mt7915_ppe_sta_authorized(struct ieee80211_sta *sta)
++{
++	struct sta_info *si = container_of(sta, struct sta_info, sta);
++
++	return test_sta_flag(si, WLAN_STA_AUTHORIZED);
++}
